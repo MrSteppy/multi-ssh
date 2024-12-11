@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 const SERVERS_ENV_VAR: &str = "PLUGIN_UPLOADER_SERVERS";
 
+//TODO add upload and command subcommands
+
 /// Uploads a plugin to one or multiple configured servers.
 ///
 /// By default, older versions of the plugin will be deleted.
