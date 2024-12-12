@@ -40,8 +40,8 @@ enum Command {
     #[arg(short = 'a', long, default_value = "delete", default_missing_value = "archive", num_args = 0..1)]
     old_version_policy: OldVersionPolicy,
     /// The directory where to upload to
-    #[arg(short, long, default_value = "plugins")]
-    directory: PathBuf,
+    #[arg(short = 'p', long, default_value = "plugins")]
+    upload_directory: PathBuf,
   },
   /// Execute a command on the servers
   #[command(visible_short_flag_alias = 'c')]
