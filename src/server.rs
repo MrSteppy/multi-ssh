@@ -131,7 +131,7 @@ impl FromStr for Server {
 
 impl Display for Server {
   fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-    write!(f, "{}:{:?}", self.ssh_name, self.server_directory_path)
+    write!(f, "{}:{}", self.ssh_name, self.server_directory_path.to_string_lossy())
   }
 }
 
