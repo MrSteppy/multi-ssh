@@ -1,12 +1,17 @@
-mod server;
+mod action;
 mod file;
+mod server;
 
+use crate::action::{Action, FileAction, ServerActions};
+use crate::file::{FileMatcher, FileNameInfo};
 use clap::{Parser, Subcommand, ValueEnum};
 use lazy_regex::{lazy_regex, Lazy, Regex};
 use server::{Server, ServerReference};
 use std::cell::LazyCell;
 use std::env;
 use std::hash::Hash;
+use std::io::Write;
+use std::iter::once;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::str::FromStr;
@@ -101,7 +106,146 @@ fn main() -> Result<(), String> {
       no_confirm,
       file_name,
     } => {
-      todo!()
+      start_ssh_agent()?;
+
+      let file_name_info =
+        FileNameInfo::try_from(file.clone()).map_err(|e| format!("bad file: {e}"))?;
+
+      //create overview of what has to be done on each server
+      let actions = servers
+        .iter()
+        .map(|server| {
+          Ok(ServerActions {
+            server,
+            actions: {
+              let output = ShellCmd::new("ssh")
+                .arg(&server.ssh_name)
+                .arg(format!(
+                  "cd {:?}; ls {:?}",
+                  server.server_directory_path, upload_directory
+                ))
+                .stdout(Stdio::piped())
+                .output()
+                .map_err(|e| format!("failed to query files via ssh: {e}"))?;
+              let output = String::from_utf8_lossy(&output.stdout);
+
+              let mut file_matcher =
+                FileMatcher::from(file_name.as_ref().unwrap_or(&file_name_info.name));
+              if let Some(extension) = file_name_info.extension.as_ref() {
+                file_matcher = file_matcher.and_extension(extension);
+              }
+
+              let add_action_iter = once(FileAction {
+                file: file.clone(),
+                kind: Action::Add,
+              });
+              let mut files = output.lines();
+              match old_version_policy {
+                OldVersionPolicy::Ignore => {
+                  let file_name = file_name_info.to_full_file_name();
+                  vec![if files.any(|file| file == file_name) {
+                    FileAction {
+                      file: PathBuf::from(file_name),
+                      kind: Action::Replace,
+                    }
+                  } else {
+                    FileAction {
+                      file: file.clone(),
+                      kind: Action::Add,
+                    }
+                  }]
+                }
+                OldVersionPolicy::Archive => files
+                  .filter(|file| file_matcher.matches(file))
+                  .map(|file| FileAction {
+                    file: PathBuf::from(file),
+                    kind: Action::Rename {
+                      new_name: format!("{file}{}", file.chars().last().unwrap_or('1')).into(),
+                    },
+                  })
+                  .chain(add_action_iter)
+                  .collect(),
+                OldVersionPolicy::Delete => files
+                  .filter(|file| file_matcher.matches(file))
+                  .map(|file| FileAction {
+                    file: PathBuf::from(file),
+                    kind: Action::Delete,
+                  })
+                  .chain(add_action_iter)
+                  .collect(),
+              }
+            },
+          })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+      println!("The following actions will be performed:");
+      for server_actions in &actions {
+        println!("{server_actions}");
+      }
+
+      if !no_confirm {
+        print!("Continue? [Y|n] ");
+        std::io::stdout().flush().expect("failed to flush stdout");
+        let mut buffer = String::new();
+        std::io::stdin()
+          .read_line(&mut buffer)
+          .expect("failed to read stdin");
+        match buffer.to_lowercase().trim() {
+          "n" | "no" => {
+            println!("Aborting...");
+            return Ok(());
+          }
+          _ => {}
+        }
+      }
+
+      for server_actions in actions {
+        let server = server_actions.server;
+        println!("Performing actions on {}...", server.ssh_name);
+        for file_action in server_actions.actions {
+          match file_action.kind {
+            Action::Add | Action::Replace => {
+              ShellCmd::new("scp")
+                .arg(file.clone())
+                .arg(format!(
+                  "{}:{:?}/{upload_directory:?}",
+                  server.ssh_name, server.server_directory_path
+                ))
+                .spawn()
+                .map_err(|e| format!("failed to upload file: {e}"))?
+                .wait()
+                .map_err(|e| format!("failed to wait for upload: {e}"))?;
+            }
+            Action::Delete => {
+              ShellCmd::new("ssh")
+                .arg(&server.ssh_name)
+                .arg(format!(
+                  "cd {:?}; cd {upload_directory:?}; rm {:?}",
+                  server.server_directory_path, file_action.file
+                ))
+                .spawn()
+                .map_err(|e| format!("failed to send delete command: {e}"))?
+                .wait()
+                .map_err(|e| format!("failed to wait for delete command: {e}"))?;
+            }
+            Action::Rename { new_name } => {
+              ShellCmd::new("ssh")
+                .arg(&server.ssh_name)
+                .arg(format!(
+                  "cd {:?}; cd {upload_directory:?}; mv {:?} {new_name:?}",
+                  server.server_directory_path, file_action.file
+                ))
+                .spawn()
+                .map_err(|e| format!("failed to send rename command: {e}"))?
+                .wait()
+                .map_err(|e| format!("failed to wait for rename command: {e}"))?;
+            }
+          }
+        }
+      }
+
+      println!("Done!")
     }
     Command::Command { command } => {
       start_ssh_agent()?;

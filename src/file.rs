@@ -3,13 +3,19 @@ use std::fmt::{Display, Formatter};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
-pub struct FileInfo {
+pub struct FileNameInfo {
   pub name: String,
   pub version: Option<String>,
-  pub ending: Option<String>,
+  pub extension: Option<String>,
 }
 
-impl TryFrom<PathBuf> for FileInfo {
+impl FileNameInfo {
+  pub fn to_full_file_name(&self) -> String {
+    self.to_string()
+  }
+}
+
+impl TryFrom<PathBuf> for FileNameInfo {
   type Error = FileInfoError;
 
   fn try_from(file: PathBuf) -> Result<Self, Self::Error> {
@@ -22,7 +28,7 @@ impl TryFrom<PathBuf> for FileInfo {
       .to_str()
       .ok_or(FileInfoError::InvalidCharactersInFileName)?;
 
-    let (file_name_without_version, ending) =
+    let (file_name_without_version, extension) =
       match file_name.rsplit_once('.').filter(|(_, ending)| {
         ending.parse::<u32>().is_err() //there are usually no file extensions which are just a number, but rather versions
       }) {
@@ -38,12 +44,12 @@ impl TryFrom<PathBuf> for FileInfo {
     Ok(Self {
       name: name.to_string(),
       version,
-      ending,
+      extension,
     })
   }
 }
 
-impl Display for FileInfo {
+impl Display for FileNameInfo {
   fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
     write!(
       f,
@@ -55,9 +61,9 @@ impl Display for FileInfo {
         .map(|v| format!("-{v}"))
         .unwrap_or_default(),
       self
-        .ending
+        .extension
         .as_ref()
-        .map(|e| format!(".{e}"))
+        .map(|extension| format!(".{extension}"))
         .unwrap_or_default()
     )
   }
@@ -80,20 +86,56 @@ impl Display for FileInfoError {
 
 impl Error for FileInfoError {}
 
+#[derive(Debug, Clone)]
+pub struct FileMatcher {
+  name: String,
+  extension: Option<String>,
+}
+
+impl FileMatcher {
+  pub fn from<S>(name: S) -> Self
+  where
+    S: ToString,
+  {
+    Self {
+      name: name.to_string(),
+      extension: None,
+    }
+  }
+
+  pub fn and_extension<S>(self, extension: S) -> Self
+  where
+    S: ToString,
+  {
+    Self {
+      extension: Some(extension.to_string()),
+      ..self
+    }
+  }
+
+  pub fn matches(&self, file_name: &str) -> bool {
+    file_name.starts_with(&self.name)
+      && self
+        .extension
+        .as_ref()
+        .is_none_or(|extension| file_name.ends_with(extension))
+  }
+}
+
 #[cfg(test)]
-mod test_file_info {
-  use crate::file::FileInfo;
+mod test_file_name_info {
+  use crate::file::FileNameInfo;
   use std::path::PathBuf;
 
   #[test]
   fn test_from_plugin() {
     assert_eq!(
-      FileInfo {
+      FileNameInfo {
         name: "TestPlugin".to_string(),
         version: Some("1.0.0".to_string()),
-        ending: Some("jar".to_string()),
+        extension: Some("jar".to_string()),
       },
-      FileInfo::try_from(PathBuf::from("test-ressources/files/TestPlugin-1.0.0.jar"))
+      FileNameInfo::try_from(PathBuf::from("test-ressources/files/TestPlugin-1.0.0.jar"))
         .expect("valid file")
     );
   }
@@ -101,12 +143,12 @@ mod test_file_info {
   #[test]
   fn test_from_unversioned() {
     assert_eq!(
-      FileInfo {
+      FileNameInfo {
         name: "unversioned".to_string(),
         version: None,
-        ending: Some("jar".to_string()),
+        extension: Some("jar".to_string()),
       },
-      FileInfo::try_from(PathBuf::from("test-ressources/files/unversioned.jar"))
+      FileNameInfo::try_from(PathBuf::from("test-ressources/files/unversioned.jar"))
         .expect("valid file")
     );
   }
@@ -114,24 +156,45 @@ mod test_file_info {
   #[test]
   fn test_from_versioned_bin() {
     assert_eq!(
-      FileInfo {
+      FileNameInfo {
         name: "bin".to_string(),
         version: Some("7.3".to_string()),
-        ending: None,
+        extension: None,
       },
-      FileInfo::try_from(PathBuf::from("test-ressources/files/bin-7.3")).expect("valid file")
+      FileNameInfo::try_from(PathBuf::from("test-ressources/files/bin-7.3")).expect("valid file")
     );
   }
 
   #[test]
   fn test_from_unversioned_bin() {
     assert_eq!(
-      FileInfo {
+      FileNameInfo {
         name: "test".to_string(),
         version: None,
-        ending: None,
+        extension: None,
       },
-      FileInfo::try_from(PathBuf::from("test-ressources/files/test")).expect("valid file")
+      FileNameInfo::try_from(PathBuf::from("test-ressources/files/test")).expect("valid file")
     );
+  }
+}
+
+#[cfg(test)]
+mod test_file_matcher {
+  use crate::file::FileMatcher;
+
+  #[test]
+  fn test_match_with_extension() {
+    let matcher = FileMatcher::from("test").and_extension(".jar");
+    assert!(matcher.matches("test.jar"));
+    assert!(matcher.matches("test-1.3.0.jar"));
+    assert!(!matcher.matches("test"));
+  }
+  
+  #[test]
+  fn test_match_without_extension() {
+    let matcher = FileMatcher::from("test");
+    assert!(matcher.matches("test.jar"));
+    assert!(matcher.matches("test-1.3.0.jar"));
+    assert!(matcher.matches("test"));
   }
 }
