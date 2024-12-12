@@ -113,6 +113,7 @@ impl FileMatcher {
     }
   }
 
+  //TODO return kind of match (partial | full) and consider replacing on full match in delete policy
   pub fn matches(&self, file_name: &str) -> bool {
     file_name.starts_with(&self.name)
       && self

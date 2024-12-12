@@ -9,15 +9,6 @@ pub struct ServerActions<'a> {
   pub actions: Vec<FileAction>
 }
 
-impl <'a> ServerActions<'a> {
-  pub fn new(server: &'a Server) -> Self {
-    Self {
-      server,
-      actions: vec![],
-    }
-  }
-}
-
 impl Display for ServerActions<'_> {
   fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
     write!(f, "{}: ", self.server.ssh_name)?;
@@ -37,10 +28,10 @@ pub struct FileAction {
 impl Display for FileAction {
   fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
     match &self.kind {
-      Action::Add => write!(f, "+ adding {:?}", self.file),
-      Action::Replace => write!(f, "~ replacing {:?}", self.file),
-      Action::Delete => write!(f, "- deleting {:?}", self.file),
-      Action::Rename { new_name } => write!(f, "* renaming {:?} -> {:?}", self.file, new_name),
+      Action::Add => write!(f, "+ adding {}", self.file.to_string_lossy()),
+      Action::Replace => write!(f, "~ replacing {}", self.file.to_string_lossy()),
+      Action::Delete => write!(f, "- deleting {}", self.file.to_string_lossy()),
+      Action::Rename { new_name } => write!(f, "* renaming {} -> {}", self.file.to_string_lossy(), new_name.to_string_lossy()),
     }
   }
 }
