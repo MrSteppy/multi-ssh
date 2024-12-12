@@ -1,4 +1,5 @@
 mod server;
+mod file;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use lazy_regex::{lazy_regex, Lazy, Regex};
