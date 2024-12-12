@@ -70,7 +70,6 @@ enum OldVersionPolicy {
 
 fn main() -> Result<(), String> {
   let args = Args::parse();
-  dbg!(&args);
 
   let mut configured_servers = LazyCell::new(parse_server_configuration_from_env);
   let servers = args
@@ -89,8 +88,6 @@ fn main() -> Result<(), String> {
         })
     })
     .collect::<Result<Vec<_>, _>>()?;
-
-  dbg!(&servers);
 
   match args.command {
     Command::Upload {
