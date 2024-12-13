@@ -6,12 +6,13 @@ use std::path::PathBuf;
 #[derive(Debug)]
 pub struct ServerActions<'a> {
   pub server: &'a Server,
-  pub actions: Vec<FileAction>
+  pub working_directory: PathBuf,
+  pub actions: Vec<FileAction>,
 }
 
 impl Display for ServerActions<'_> {
   fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-    write!(f, "{}: ", self.server.ssh_name)?;
+    write!(f, "{}: ({})", self.server.ssh_name, self.working_directory.to_string_lossy())?;
     for action in &self.actions {
       write!(f, "\n{}", action)?;
     }
@@ -31,7 +32,12 @@ impl Display for FileAction {
       Action::Add => write!(f, "+ adding {}", self.file.to_string_lossy()),
       Action::Replace => write!(f, "~ replacing {}", self.file.to_string_lossy()),
       Action::Delete => write!(f, "- deleting {}", self.file.to_string_lossy()),
-      Action::Rename { new_name } => write!(f, "* renaming {} -> {}", self.file.to_string_lossy(), new_name.to_string_lossy()),
+      Action::Rename { new_name } => write!(
+        f,
+        "* renaming {} -> {}",
+        self.file.to_string_lossy(),
+        new_name.to_string_lossy()
+      ),
     }
   }
 }
@@ -41,8 +47,5 @@ pub enum Action {
   Add,
   Replace,
   Delete,
-  Rename {
-    new_name: OsString,
-  }
+  Rename { new_name: OsString },
 }
-

@@ -116,12 +116,13 @@ fn main() -> Result<(), String> {
       let actions = servers
         .iter()
         .map(|server| {
+          let working_directory = server.server_directory_path.join(&upload_directory);
           Ok(ServerActions {
             server,
             actions: {
               let output = ShellCmd::new("ssh")
                 .arg(&server.ssh_name)
-                .arg(osf!("ls ") + server.server_directory_path.join(&upload_directory))
+                .arg(osf!("ls ") + &working_directory)
                 .stdout(Stdio::piped())
                 .output()
                 .map_err(|e| format!("failed to query files via ssh: {e}"))?;
@@ -183,9 +184,10 @@ fn main() -> Result<(), String> {
                     actions.push(add_action);
                   }
                   actions
-                },
+                }
               }
             },
+            working_directory,
           })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -219,11 +221,7 @@ fn main() -> Result<(), String> {
             Action::Add | Action::Replace => {
               ShellCmd::new("scp")
                 .arg(file.clone())
-                .arg(
-                  osf!(&server.ssh_name)
-                    + ":"
-                    + server.server_directory_path.join(&upload_directory),
-                )
+                .arg(osf!(&server.ssh_name) + ":" + &server_actions.working_directory)
                 .spawn()
                 .map_err(|e| format!("failed to upload file: {e}"))?
                 .wait()
@@ -232,12 +230,7 @@ fn main() -> Result<(), String> {
             Action::Delete => {
               ShellCmd::new("ssh")
                 .arg(&server.ssh_name)
-                .arg(
-                  osf!("cd ")
-                    + server.server_directory_path.join(&upload_directory)
-                    + "; rm "
-                    + &file_action.file,
-                )
+                .arg(osf!("cd ") + &server_actions.working_directory + "; rm " + &file_action.file)
                 .spawn()
                 .map_err(|e| format!("failed to send delete command: {e}"))?
                 .wait()
@@ -248,7 +241,7 @@ fn main() -> Result<(), String> {
                 .arg(&server.ssh_name)
                 .arg(
                   osf!("cd ")
-                    + server.server_directory_path.join(&upload_directory)
+                    + &server_actions.working_directory
                     + "; mv "
                     + &file_action.file
                     + " "
