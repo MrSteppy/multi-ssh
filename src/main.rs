@@ -1,5 +1,6 @@
 mod action;
 mod file;
+mod os_string_builder;
 mod server;
 
 use crate::action::{Action, FileAction, ServerActions};
@@ -9,7 +10,6 @@ use lazy_regex::{lazy_regex, Lazy, Regex};
 use server::{Server, ServerReference};
 use std::cell::LazyCell;
 use std::env;
-use std::ffi::OsString;
 use std::hash::Hash;
 use std::io::Write;
 use std::iter::once;
@@ -119,13 +119,9 @@ fn main() -> Result<(), String> {
           Ok(ServerActions {
             server,
             actions: {
-              //TODO don't use debug values here, use joiner
               let output = ShellCmd::new("ssh")
                 .arg(&server.ssh_name)
-                .arg(format!(
-                  "cd {:?}; ls {:?}",
-                  server.server_directory_path, upload_directory
-                ))
+                .arg(osf!("ls ") + server.server_directory_path.join(&upload_directory))
                 .stdout(Stdio::piped())
                 .output()
                 .map_err(|e| format!("failed to query files via ssh: {e}"))?;
@@ -206,47 +202,43 @@ fn main() -> Result<(), String> {
         for file_action in server_actions.actions {
           match file_action.kind {
             Action::Add | Action::Replace => {
-              //TODO replace with joiner
-              let mut destination = OsString::from(&server.ssh_name);
-              destination.push(":");
-              destination.push(&server.server_directory_path);
-              if !server
-                .server_directory_path
-                .to_string_lossy()
-                .ends_with("/")
-              {
-                destination.push("/");
-              }
-              destination.push(&upload_directory);
               ShellCmd::new("scp")
                 .arg(file.clone())
-                .arg(destination)
+                .arg(
+                  osf!(&server.ssh_name)
+                    + ":"
+                    + server.server_directory_path.join(&upload_directory),
+                )
                 .spawn()
                 .map_err(|e| format!("failed to upload file: {e}"))?
                 .wait()
                 .map_err(|e| format!("failed to wait for upload: {e}"))?;
             }
             Action::Delete => {
-              //TODO don't use debug values here, use joiner
               ShellCmd::new("ssh")
                 .arg(&server.ssh_name)
-                .arg(format!(
-                  "cd {:?}; cd {upload_directory:?}; rm {:?}",
-                  server.server_directory_path, file_action.file
-                ))
+                .arg(
+                  osf!("cd ")
+                    + server.server_directory_path.join(&upload_directory)
+                    + "; rm "
+                    + &file_action.file,
+                )
                 .spawn()
                 .map_err(|e| format!("failed to send delete command: {e}"))?
                 .wait()
                 .map_err(|e| format!("failed to wait for delete command: {e}"))?;
             }
             Action::Rename { new_name } => {
-              //TODO don't use debug values, use joiner
               ShellCmd::new("ssh")
                 .arg(&server.ssh_name)
-                .arg(format!(
-                  "cd {:?}; cd {upload_directory:?}; mv {:?} {new_name:?}",
-                  server.server_directory_path, file_action.file
-                ))
+                .arg(
+                  osf!("cd ")
+                    + server.server_directory_path.join(&upload_directory)
+                    + "; mv "
+                    + &file_action.file
+                    + " "
+                    + new_name,
+                )
                 .spawn()
                 .map_err(|e| format!("failed to send rename command: {e}"))?
                 .wait()
@@ -262,10 +254,9 @@ fn main() -> Result<(), String> {
       start_ssh_agent()?;
       for server in servers {
         println!("Running command on '{}'...", server.ssh_name);
-        //TODO don't use debug values, use joiner
         ShellCmd::new("ssh")
           .arg(server.ssh_name)
-          .arg(format!("cd {:?}; {command}", server.server_directory_path))
+          .arg(osf!("cd ") + server.server_directory_path + "; " + &command)
           .spawn()
           .map_err(|_| "failed to start ssh command".to_string())?
           .wait()
@@ -342,5 +333,14 @@ mod test {
       ],
       servers
     );
+  }
+
+  #[test]
+  fn path_experiment() {
+    let server_dir = PathBuf::from("steptech");
+    let upload_dir = PathBuf::from("/home"); //absolute path
+
+    let joined = server_dir.join(upload_dir);
+    assert_eq!(PathBuf::from("/home"), joined);
   }
 }
