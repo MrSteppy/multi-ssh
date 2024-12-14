@@ -60,7 +60,7 @@ multi-ssh -u --help
 
 ## Building from source
 
-This is a rust project so you will need [rustup and cargo](https://doc.rust-lang.org/cargo/getting-started/installation.html).
+This is a rust project so you will need [rust and cargo](https://doc.rust-lang.org/cargo/getting-started/installation.html).
 
 Once you have that installed, just run
 ```bash
