@@ -1,10 +1,11 @@
 # multi-ssh
 
-An application to upload a file or perform a command on multiple servers via ssh and scp. 
+An application to upload or edit a file or perform a command on multiple servers via ssh and scp. 
 
 ## Configuration
 
 Set the environment variable `MSSH_SERVERS` to configure the server directories of your ssh servers.
+Use the `MSSH_EDITOR` variable to configure your editor command.
 Furthermore, ensure that in your shell the following commands are set up and working:
 - ssh
 - scp
@@ -13,10 +14,11 @@ Furthermore, ensure that in your shell the following commands are set up and wor
 
 Ergo you should be able to connect to your desired servers via ssh and be able to start an ssh agent.
 
-### Linux example
+### Environment variable setup example for linux
 
 ```bash
 export MSSH_SERVERS="crea:server/creative2,sky:sky,city:city2"
+export MSSH_EDITOR="kate -b <file>" #<file> is the placeholder for the file name
 ```
 
 ## Usage
@@ -57,6 +59,15 @@ For detailed usage of the upload feature see
 ```bash
 multi-ssh -u --help
 ```
+
+### Editor example
+
+Edit the server properties of steptech
+```bash
+multi-ssh steptech -e server.properties
+```
+Note that the above command will create a `.mssh` folder in your current working directory. That directory can be 
+changed with the `-d` flag.
 
 ## Building from source
 

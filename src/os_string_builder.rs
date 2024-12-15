@@ -3,6 +3,24 @@ use std::fmt::{Debug, Formatter};
 use std::hash::{Hash, Hasher};
 use std::ops::{Add, AddAssign};
 
+pub trait ReplaceWithOsStr<'a, Pattern = &'a str> {
+  #[must_use]
+  fn replace_with_os_str(&'a self, pattern: Pattern, replacement: impl AsRef<OsStr>) -> OsString;
+}
+
+impl<'a> ReplaceWithOsStr<'a> for str {
+  fn replace_with_os_str(&'a self, pattern: &'a str, replacement: impl AsRef<OsStr>) -> OsString {
+    let mut parts = self.split(pattern).collect::<Vec<_>>();
+    let mut builder = OsStringBuilder::from(parts.remove(0));
+    let replacement = replacement.as_ref();
+    for part in parts {
+      builder += replacement;
+      builder += part;
+    }
+    builder.build()
+  }
+}
+
 #[derive(Clone, Default, Eq)]
 pub struct OsStringBuilder {
   result: OsString,
@@ -86,7 +104,7 @@ macro_rules! osf {
 }
 
 #[cfg(test)]
-mod test {
+mod test_builder {
   use std::path::PathBuf;
 
   #[test]
@@ -100,5 +118,19 @@ mod test {
     let bar = PathBuf::from("bar");
 
     assert_eq!(osf!("cd ") + foo.join(&bar), "cd foo/bar");
+  }
+}
+
+#[cfg(test)]
+mod test_replace_with_os_str {
+  use crate::os_string_builder::ReplaceWithOsStr;
+  use std::ffi::OsString;
+  use std::path::PathBuf;
+
+  #[test]
+  fn test_replace() {
+    let file = PathBuf::from("foo.txt");
+
+    assert_eq!(OsString::from("nano foo.txt"), "nano <file>".replace_with_os_str("<file>", file));
   }
 }

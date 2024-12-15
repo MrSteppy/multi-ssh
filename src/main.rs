@@ -5,19 +5,23 @@ mod server;
 
 use crate::action::{Action, FileAction, ServerActions};
 use crate::file::{FileMatcher, FileNameInfo};
+use crate::os_string_builder::ReplaceWithOsStr;
 use clap::{Parser, Subcommand, ValueEnum};
 use lazy_regex::{lazy_regex, Lazy, Regex};
 use server::{Server, ServerReference};
 use std::cell::LazyCell;
-use std::env;
 use std::hash::Hash;
 use std::io::Write;
 use std::iter::once;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::str::FromStr;
+use std::{env, fs};
 
 const SERVERS_ENV_VAR: &str = "MSSH_SERVERS";
+const EDITOR_ENV_VAR: &str = "MSSH_EDITOR";
+const FILE_PLACEHOLDER: &str = "<file>";
+
 type ShellCmd = std::process::Command;
 
 /// Uploads a file or executes a command on multiple configured servers
@@ -27,7 +31,7 @@ type ShellCmd = std::process::Command;
 ///
 /// --- Configuration via environment variable ---
 ///
-/// Use MSSH_SERVERS="crea:home/crea,sky:sky,lobby:,city:city2" to configure servers.
+/// Use `MSSH_SERVERS="crea:home/crea,sky:sky,lobby:,city:city2"` to configure servers.
 #[derive(Parser, Debug)]
 #[command(version, about, long_about)]
 struct Args {
@@ -61,9 +65,34 @@ enum Command {
   },
   /// Execute a command on the servers
   #[command(visible_short_flag_alias = 'c')]
+  #[allow(clippy::enum_variant_names)]
   Command {
     /// The command to execute
     command: String,
+  },
+  /// Open a file in your local editor and upload it afterward.
+  ///
+  /// The editor will be opened for every server in the order provided by you.
+  /// The command to start the editor can be configured via environment variable `MSSH_EDITOR`:
+  ///
+  /// `export MSSH_EDITOR="nano <file>"`
+  ///
+  /// File is a placeholder that will be replaced with the actual name of the file.
+  #[command(visible_short_flag_alias = 'e')]
+  Editor {
+    /// A path to the file to edit, relative to the server directory
+    file: PathBuf,
+    /// The command to start the editor. Supports the placeholder `<file>`, e.g. "nano <file>".
+    ///
+    /// If omitted, the command will be taken from the environment variable `MSSH_EDITOR`.
+    #[arg(short, long)]
+    editor: Option<String>,
+    /// The directory where to save the file to
+    #[arg(short = 'd', long, default_value = ".mssh/downloads")]
+    working_directory: PathBuf,
+    /// Override existing files in the working directory
+    #[arg(short = 'f', long = "override", default_value = "false")]
+    override_existing: bool,
   },
 }
 
@@ -107,12 +136,11 @@ fn main() -> Result<(), String> {
       no_confirm,
       file_name,
     } => {
-      
       if servers.is_empty() {
         println!("Please provide some servers to upload to. See --help");
-        return Ok(())
+        return Ok(());
       }
-      
+
       start_ssh_agent()?;
 
       let file_name_info =
@@ -276,6 +304,70 @@ fn main() -> Result<(), String> {
           .wait()
           .map_err(|e| format!("failed to wait for ssh command completion: {e}"))?;
       }
+      println!("Done!");
+    }
+    Command::Editor {
+      file,
+      editor,
+      working_directory,
+      override_existing,
+    } => {
+      //get editor
+      let editor = editor.ok_or(()).or_else(|_| env::var(EDITOR_ENV_VAR).map_err(|e| format!("You have not specified an editor. Please do so using the --editor flag or the {EDITOR_ENV_VAR} environment variable: {e}")))?;
+
+      fs::create_dir_all(&working_directory)
+        .map_err(|e| format!("failed to create working directory: {e}"))?;
+
+      //make sure file doesn't exist in working directory yet, or will be overridden
+      let file_name = file
+        .file_name()
+        .ok_or("can only edit files, not directories")?;
+      if !override_existing
+        && fs::read_dir(&working_directory)
+          .map_err(|e| format!("failed to open working directory: {e}"))?
+          .collect::<Result<Vec<_>, _>>()
+          .map_err(|e| format!("error while querying working directory contents: {e}"))?
+          .iter()
+          .any(|entry| entry.file_name() == file_name)
+      {
+        return Err(format!(
+          "A file with the name {} already exists in {}. You can override it with --override",
+          file_name.to_string_lossy(),
+          working_directory.to_string_lossy()
+        ));
+      }
+
+      start_ssh_agent()?;
+
+      for server in servers {
+        println!("Downloading file from {}...", server.ssh_name);
+        ShellCmd::new("scp")
+          .arg(osf!(&server.ssh_name) + ":" + server.server_directory_path.join(&file))
+          .arg(&working_directory)
+          .status()
+          .map_err(|e| format!("failed to download file: {e}"))?;
+
+        //open file in editor
+        let mut shell_args = shell_words::split(&editor)
+          .map_err(|e| format!("failed to parse editor command: {e}"))?
+          .into_iter()
+          .map(|part| part.replace_with_os_str(FILE_PLACEHOLDER, working_directory.join(file_name)))
+          .collect::<Vec<_>>();
+
+        let command = shell_args.remove(0);
+        ShellCmd::new(command)
+          .args(shell_args)
+          .status()
+          .map_err(|e| format!("failed to open file in editor: {e}"))?;
+
+        //upload file again
+        ShellCmd::new("scp")
+          .arg(working_directory.join(file_name))
+          .arg(osf!(&server.ssh_name) + ":" + server.server_directory_path.join(&file))
+          .status()
+          .map_err(|e| format!("failed to upload file again: {e}"))?;
+      }
+
       println!("Done!");
     }
   }
