@@ -2,9 +2,11 @@ mod action;
 mod file;
 mod os_string_builder;
 mod server;
+mod logger;
 
 use crate::action::{Action, FileAction, ServerActions};
 use crate::file::{FileMatcher, FileNameInfo};
+use crate::logger::Logger;
 use crate::os_string_builder::ReplaceWithOsStr;
 use clap::{Parser, Subcommand, ValueEnum};
 use lazy_regex::{lazy_regex, Lazy, Regex};
@@ -109,6 +111,8 @@ enum OldVersionPolicy {
 
 fn main() -> Result<(), String> {
   let args = Args::parse();
+  
+  let logger = Logger { quiet: false };
 
   let mut configured_servers = LazyCell::new(parse_server_configuration_from_env);
   let servers = args
