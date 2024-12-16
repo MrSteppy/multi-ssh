@@ -112,7 +112,7 @@ enum OldVersionPolicy {
 fn main() -> Result<(), String> {
   let args = Args::parse();
   
-  let logger = Logger { quiet: false };
+  let logger = Logger::default();
 
   let mut configured_servers = LazyCell::new(parse_server_configuration_from_env);
   let servers = args
