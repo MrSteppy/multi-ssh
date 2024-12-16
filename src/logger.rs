@@ -1,3 +1,5 @@
+use clap::ValueEnum;
+
 #[derive(Debug, Default)]
 pub struct Logger {
   pub level: LogLevel,
@@ -17,13 +19,13 @@ impl Logger {
       println!("{}", message.to_string());
     }
   }
-  
+
   define_log_function!(info, Info);
   define_log_function!(debug, Debug);
   define_log_function!(error, Error);
 }
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Default)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Default, ValueEnum)]
 pub enum LogLevel {
   Debug,
   #[default]

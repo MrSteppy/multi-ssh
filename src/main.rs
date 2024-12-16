@@ -6,7 +6,7 @@ mod logger;
 
 use crate::action::{Action, FileAction, ServerActions};
 use crate::file::{FileMatcher, FileNameInfo};
-use crate::logger::Logger;
+use crate::logger::{LogLevel, Logger};
 use crate::os_string_builder::ReplaceWithOsStr;
 use clap::{Parser, Subcommand, ValueEnum};
 use lazy_regex::{lazy_regex, Lazy, Regex};
@@ -43,6 +43,15 @@ struct Args {
   /// The ssh names and optionally home directories of the servers to perform the action on
   #[arg(num_args = 1.., value_parser = ServerReference::from_str)]
   servers: Vec<ServerReference>,
+  /// How verbose logging output should be
+  #[arg(long, conflicts_with_all = ["quiet", "info"], default_value = "info")]
+  log_level: Option<LogLevel>,
+  /// Only log errors
+  #[arg(short, long, default_value = "false")]
+  quiet: bool,
+  /// Log additional debugging info
+  #[arg(short='v', long, default_value = "false")]
+  info: bool,
 }
 
 #[derive(Subcommand, Debug)]
