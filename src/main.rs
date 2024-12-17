@@ -3,6 +3,7 @@ mod file;
 mod logger;
 mod os_string_builder;
 mod server;
+mod command;
 
 use crate::action::{Action, FileAction, ServerActions};
 use crate::file::{FileMatcher, FileNameInfo};
