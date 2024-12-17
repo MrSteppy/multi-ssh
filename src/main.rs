@@ -1,8 +1,8 @@
 mod action;
 mod file;
+mod logger;
 mod os_string_builder;
 mod server;
-mod logger;
 
 use crate::action::{Action, FileAction, ServerActions};
 use crate::file::{FileMatcher, FileNameInfo};
@@ -50,7 +50,7 @@ struct Args {
   #[arg(short, long, default_value = "false", conflicts_with_all = ["info"])]
   quiet: bool,
   /// Log additional debugging info
-  #[arg(short='v', long, default_value = "false")]
+  #[arg(short = 'v', long, default_value = "false")]
   info: bool,
 }
 
@@ -120,8 +120,17 @@ enum OldVersionPolicy {
 
 fn main() -> Result<(), String> {
   let args = Args::parse();
-  
-  let logger = Logger::default();
+
+  let logger = Logger {
+    //all the below options are conflicting with each other so an if else is fine
+    level: if args.quiet {
+      LogLevel::Error
+    } else if args.info {
+      LogLevel::Debug
+    } else {
+      args.log_level
+    },
+  };
 
   let mut configured_servers = LazyCell::new(parse_server_configuration_from_env);
   let servers = args
