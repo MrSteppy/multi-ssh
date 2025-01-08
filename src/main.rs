@@ -1,10 +1,12 @@
 mod action;
+mod command;
 mod file;
 mod logger;
 mod os_string_builder;
 mod server;
 
 use crate::action::{Action, FileAction, ServerActions};
+use crate::command::LogRunnable;
 use crate::file::{FileMatcher, FileNameInfo};
 use crate::logger::{LogLevel, Logger};
 use crate::os_string_builder::ReplaceWithOsStr;
@@ -16,7 +18,6 @@ use std::hash::Hash;
 use std::io::Write;
 use std::iter::once;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::str::FromStr;
 use std::{env, fs};
 
@@ -159,7 +160,7 @@ fn main() -> Result<(), String> {
       file_name,
     } => {
       require_non_empty_servers(&servers)?;
-      start_ssh_agent()?;
+      start_ssh_agent(&logger)?;
 
       let file_name_info =
         FileNameInfo::try_from(file.clone()).map_err(|e| format!("bad file: {e}"))?;
@@ -175,9 +176,8 @@ fn main() -> Result<(), String> {
               let output = ShellCmd::new("ssh")
                 .arg(&server.ssh_name)
                 .arg(osf!("ls ") + &working_directory)
-                .stdout(Stdio::piped())
-                .output()
-                .map_err(|e| format!("failed to query files via ssh: {e}"))?;
+                .collect_output()
+                .map_err(|e| format!("failed to query files: {e}"))?;
               let output = String::from_utf8_lossy(&output.stdout);
 
               let mut file_matcher =
@@ -274,19 +274,15 @@ fn main() -> Result<(), String> {
               ShellCmd::new("scp")
                 .arg(file.clone())
                 .arg(osf!(&server.ssh_name) + ":" + &server_actions.working_directory)
-                .spawn()
-                .map_err(|e| format!("failed to upload file: {e}"))?
-                .wait()
-                .map_err(|e| format!("failed to wait for upload: {e}"))?;
+                .run(&logger)
+                .map_err(|e| format!("upload failure: {e}"))?;
             }
             Action::Delete => {
               ShellCmd::new("ssh")
                 .arg(&server.ssh_name)
                 .arg(osf!("cd ") + &server_actions.working_directory + "; rm " + &file_action.file)
-                .spawn()
-                .map_err(|e| format!("failed to send delete command: {e}"))?
-                .wait()
-                .map_err(|e| format!("failed to wait for delete command: {e}"))?;
+                .run(&logger)
+                .map_err(|e| format!("failed to delete old version: {e}"))?;
             }
             Action::Rename { new_name } => {
               ShellCmd::new("ssh")
@@ -299,10 +295,8 @@ fn main() -> Result<(), String> {
                     + " "
                     + new_name,
                 )
-                .spawn()
-                .map_err(|e| format!("failed to send rename command: {e}"))?
-                .wait()
-                .map_err(|e| format!("failed to wait for rename command: {e}"))?;
+                .run(&logger)
+                .map_err(|e| format!("failed to rename: {e}"))?;
             }
           }
         }
@@ -311,17 +305,15 @@ fn main() -> Result<(), String> {
       log!(logger, "Done!");
     }
     Command::Command { command } => {
-      start_ssh_agent()?;
+      start_ssh_agent(&logger)?;
       require_non_empty_servers(&servers)?;
       for server in servers {
         log!(logger, "Running command on '{}'...", server.ssh_name);
         ShellCmd::new("ssh")
           .arg(server.ssh_name)
           .arg(osf!("cd ") + server.server_directory_path + "; " + &command)
-          .spawn()
-          .map_err(|_| "failed to start ssh command".to_string())?
-          .wait()
-          .map_err(|e| format!("failed to wait for ssh command completion: {e}"))?;
+          .run(&logger)
+          .map_err(|e| format!("{e}"))?;
       }
       log!(logger, "Done!");
     }
@@ -357,15 +349,15 @@ fn main() -> Result<(), String> {
       }
 
       require_non_empty_servers(&servers)?;
-      start_ssh_agent()?;
+      start_ssh_agent(&logger)?;
 
       for server in servers {
         log!(logger, "Downloading file from {}...", server.ssh_name);
         ShellCmd::new("scp")
           .arg(osf!(&server.ssh_name) + ":" + server.server_directory_path.join(&file))
           .arg(&working_directory)
-          .status()
-          .map_err(|e| format!("failed to download file: {e}"))?;
+          .run(&logger)
+          .map_err(|e| format!("download failure: {e}"))?;
 
         //open file in editor
         let mut shell_args = shell_words::split(&editor)
@@ -377,15 +369,15 @@ fn main() -> Result<(), String> {
         let command = shell_args.remove(0);
         ShellCmd::new(command)
           .args(shell_args)
-          .status()
+          .run(&logger)
           .map_err(|e| format!("failed to open file in editor: {e}"))?;
 
         //upload file again
         ShellCmd::new("scp")
           .arg(working_directory.join(file_name))
           .arg(osf!(&server.ssh_name) + ":" + server.server_directory_path.join(&file))
-          .status()
-          .map_err(|e| format!("failed to upload file again: {e}"))?;
+          .run(&logger)
+          .map_err(|e| format!("failed to re-upload file: {e}"))?;
       }
 
       log!(logger, "Done!");
@@ -403,12 +395,11 @@ fn require_non_empty_servers(servers: &[Server]) -> Result<(), String> {
   }
 }
 
-fn start_ssh_agent() -> Result<(), String> {
+fn start_ssh_agent(logger: &Logger) -> Result<(), String> {
   //start the ssh agent
   let agent_output = ShellCmd::new("ssh-agent")
     .arg("-s")
-    .stdout(Stdio::piped())
-    .output()
+    .collect_output()
     .map_err(|e| format!("failed to start ssh agent: {e}"))?;
   let agent_stdout = String::from_utf8_lossy(&agent_output.stdout);
   if !agent_output.status.success() {
@@ -424,10 +415,8 @@ fn start_ssh_agent() -> Result<(), String> {
 
   //add the ssh key
   ShellCmd::new("ssh-add")
-    .spawn()
-    .map_err(|e| format!("failed to add ssh key: {}", e))?
-    .wait()
-    .expect("failed to wait on ssh-add");
+    .run(logger)
+    .map_err(|e| format!("failed to add ssh-key: {e}"))?;
   Ok(())
 }
 

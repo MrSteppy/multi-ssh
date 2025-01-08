@@ -39,7 +39,7 @@ macro_rules! log {
     $logger.$level(format!($($args)*));
   };
   ($logger:expr, $($args:tt)*) => {
-    log!($logger, info, $($args)*);
+    log!($logger, info, $($args)*); //TODO better use default level with log function instead of assuming info as default
   }
 }
 
