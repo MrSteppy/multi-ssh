@@ -66,8 +66,7 @@ Edit the server properties of steptech
 ```bash
 multi-ssh steptech -e server.properties
 ```
-Note that the above command will create a `.mssh` folder in your current working directory. That directory can be 
-changed with the `-d` flag.
+This will create a copy of the file in your `~/Downloads` directory. That directory can be changed using the `-d` flag.  
 
 ## Building from source
 
