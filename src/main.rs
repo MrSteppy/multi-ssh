@@ -10,7 +10,7 @@ use crate::command::{ExecutionError, LogRunnable, SpecificExecutionError};
 use crate::file::{FileMatcher, FileNameInfo};
 use crate::logger::{LogLevel, Logger};
 use crate::os_string_builder::ReplaceWithOsStr;
-use crate::server::ServerAddress;
+use crate::server::{RelativeLocalPathAnker, ServerAddress};
 use clap::{Parser, Subcommand, ValueEnum};
 use lazy_regex::{lazy_regex, Lazy, Regex};
 use server::{Server, ServerReference};
@@ -614,7 +614,7 @@ fn parse_server_configuration(config_str: &str) -> Result<Vec<Server>, String> {
   config_str
     .split(',')
     .map(|server_entry| {
-      Server::from_str(server_entry)
+      Server::from_str(server_entry, RelativeLocalPathAnker::Home)
         .map_err(|e| format!("Invalid server entry '{server_entry}': {e}"))
     })
     .collect()
