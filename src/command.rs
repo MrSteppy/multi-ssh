@@ -49,6 +49,7 @@ fn collect_output(
   let output = command.output()?; //pipes stdout and stderr automatically
   if !output.status.success() {
     if let Some(logger) = logger {
+      log!(logger, error, "{}", String::from_utf8_lossy(&output.stdout));
       log!(logger, error, "{}", String::from_utf8_lossy(&output.stderr));
     }
     Err(output.status)?;

@@ -10,6 +10,7 @@ use crate::command::LogRunnable;
 use crate::file::{FileMatcher, FileNameInfo};
 use crate::logger::{LogLevel, Logger};
 use crate::os_string_builder::ReplaceWithOsStr;
+use crate::server::ServerAddress;
 use clap::{Parser, Subcommand, ValueEnum};
 use lazy_regex::{lazy_regex, Lazy, Regex};
 use server::{Server, ServerReference};
@@ -156,7 +157,7 @@ fn main() -> Result<(), String> {
     .servers
     .iter()
     .map(|server_reference| {
-      let server_name = server_reference.get_name();
+      let server_name = server_reference.get_identifier();
       server_reference
         .clone()
         .try_resolve_lazy(&mut configured_servers)
@@ -191,12 +192,22 @@ fn main() -> Result<(), String> {
           Ok(ServerActions {
             server,
             actions: {
-              let output = ShellCmd::new("ssh")
-                .arg(&server.ssh_name)
-                .arg(osf!("ls ") + &working_directory)
+              let mut ls_command = match &server.address {
+                ServerAddress::Ssh { ssh_address } => {
+                  let mut cmd = ShellCmd::new("ssh");
+                  cmd.arg(ssh_address).arg(osf!("ls ") + &working_directory);
+                  cmd
+                }
+                ServerAddress::Localhost => {
+                  let mut cmd = ShellCmd::new("ls");
+                  cmd.arg(&working_directory);
+                  cmd
+                }
+              };
+              let ls_output = ls_command
                 .collect_output()
                 .map_err(|e| format!("failed to query files: {e}"))?;
-              let output = String::from_utf8_lossy(&output.stdout);
+              let output = String::from_utf8_lossy(&ls_output.stdout);
 
               let mut file_matcher =
                 FileMatcher::from(file_name.as_ref().unwrap_or(&file_name_info.name));
@@ -279,37 +290,52 @@ fn main() -> Result<(), String> {
 
       for server_actions in actions {
         let server = server_actions.server;
-        log!(logger, "Performing actions on {}...", server.ssh_name);
+        log!(logger, "Performing actions on {}...", server.get_name());
         for file_action in server_actions.actions {
           match file_action.kind {
             Action::Add | Action::Replace => {
+              let scp_target = osf!(match &server.address {
+                ServerAddress::Ssh { ssh_address } => format!("{ssh_address}:"),
+                ServerAddress::Localhost => "".to_string(),
+              }) + &server_actions.working_directory;
               ShellCmd::new("scp")
                 .arg(file.clone())
-                .arg(osf!(&server.ssh_name) + ":" + &server_actions.working_directory)
+                .arg(scp_target)
                 .run(&logger)
                 .map_err(|e| format!("upload failure: {e}"))?;
             }
-            Action::Delete => {
-              ShellCmd::new("ssh")
-                .arg(&server.ssh_name)
-                .arg(osf!("cd ") + &server_actions.working_directory + "; rm " + &file_action.file)
-                .run(&logger)
-                .map_err(|e| format!("failed to delete old version: {e}"))?;
-            }
-            Action::Rename { new_name } => {
-              ShellCmd::new("ssh")
-                .arg(&server.ssh_name)
-                .arg(
-                  osf!("cd ")
-                    + &server_actions.working_directory
-                    + "; mv "
-                    + &file_action.file
-                    + " "
-                    + new_name,
-                )
-                .run(&logger)
-                .map_err(|e| format!("failed to rename: {e}"))?;
-            }
+            Action::Delete => match &server.address {
+              ServerAddress::Ssh { ssh_address } => {
+                ShellCmd::new("ssh")
+                  .arg(ssh_address)
+                  .arg(osf!("rm ") + server_actions.working_directory.join(&file_action.file))
+                  .run(&logger)
+                  .map_err(|e| format!("failed to delete old version: {e}"))?;
+              }
+              ServerAddress::Localhost => {
+                fs::remove_file(server_actions.working_directory.join(&file_action.file))
+                  .map_err(|e| format!("failed to delete old version: {e}"))?;
+              }
+            },
+            Action::Rename { new_name } => match &server.address {
+              ServerAddress::Ssh { ssh_address } => {
+                ShellCmd::new("ssh")
+                  .arg(ssh_address)
+                  .arg(
+                    osf!("mv ")
+                      + server_actions.working_directory.join(&file_action.file)
+                      + " "
+                      + server_actions.working_directory.join(&new_name),
+                  )
+                  .run(&logger)
+                  .map_err(|e| format!("failed to rename: {e}"))?;
+              }
+              ServerAddress::Localhost => {
+                let dir = &server_actions.working_directory;
+                fs::rename(dir.join(&file_action.file), dir.join(&new_name))
+                  .map_err(|e| format!("failed to rename: {e}"))?;
+              }
+            },
           }
         }
       }
@@ -320,12 +346,25 @@ fn main() -> Result<(), String> {
       start_ssh_agent(&logger)?;
       require_non_empty_servers(&servers)?;
       for server in servers {
-        log!(logger, "Running command on '{}'...", server.ssh_name);
-        ShellCmd::new("ssh")
-          .arg(server.ssh_name)
-          .arg(osf!("cd ") + server.server_directory_path + "; " + &command)
-          .run(&logger)
-          .map_err(|e| format!("{e}"))?;
+        log!(logger, "Running command on '{}'...", server.get_name());
+        match &server.address {
+          ServerAddress::Ssh { ssh_address } => {
+            ShellCmd::new("ssh")
+              .arg(ssh_address)
+              .arg(osf!("cd ") + server.server_directory_path + "; " + &command)
+              .run(&logger)
+              .map_err(|e| format!("{e}"))?;
+          }
+          ServerAddress::Localhost => {
+            let mut command_args =
+              shell_words::split(&command).map_err(|e| format!("failed to parse command: {e}"))?;
+            ShellCmd::new(command_args.remove(0))
+              .args(&command_args)
+              .current_dir(&server.server_directory_path)
+              .run(&logger)
+              .map_err(|e| format!("{e}"))?;
+          }
+        }
       }
       log!(logger, "Done!");
     }
@@ -339,12 +378,8 @@ fn main() -> Result<(), String> {
       let download_directory = match download_directory {
         Some(download_directory) => download_directory,
         None => {
-          let home_dir = homedir::my_home()
-            .map_err(|e| format!("Failed to determine your home directory: {e}"))
-            .and_then(|home_dir| {
-              home_dir.ok_or("Failed to determine your home directory".to_string())
-            })
-            .map_err(|e| format!("Can't determine download directory: {e}"))?;
+          let home_dir =
+            get_home_directory().map_err(|e| format!("Can't determine download directory: {e}"))?;
           home_dir.join("Downloads")
         }
       };
@@ -355,7 +390,7 @@ fn main() -> Result<(), String> {
       fs::create_dir_all(&download_directory)
         .map_err(|e| format!("failed to create working directory: {e}"))?;
 
-      //make sure file doesn't exist in working directory yet, or will be overridden
+      //make sure file doesn't exist in working directory yet, or it will be overridden
       let file_name = file
         .file_name()
         .ok_or("can only edit files, not directories")?;
@@ -394,15 +429,19 @@ fn main() -> Result<(), String> {
       start_ssh_agent(&logger)?;
 
       for server in servers {
-        log!(logger, "Downloading file from {}...", server.ssh_name);
+        log!(logger, "Getting file from {}...", server.get_name());
+        let file_source = osf!(match &server.address {
+          ServerAddress::Ssh { ssh_address } => format!("{ssh_address}:"),
+          ServerAddress::Localhost => "".to_string(),
+        }) + server.server_directory_path.join(&file);
         ShellCmd::new("scp")
-          .arg(osf!(&server.ssh_name) + ":" + server.server_directory_path.join(&file))
+          .arg(&file_source)
           .arg(&download_directory)
           .run(&logger)
           .map_err(|e| format!("download failure: {e}"))?;
 
         //open file in editor
-        let mut shell_args = shell_words::split(&editor)
+        let mut editor_command_args = shell_words::split(&editor)
           .map_err(|e| format!("failed to parse editor command: {e}"))?
           .into_iter()
           .map(|part| {
@@ -410,16 +449,16 @@ fn main() -> Result<(), String> {
           })
           .collect::<Vec<_>>();
 
-        let command = shell_args.remove(0);
+        let command = editor_command_args.remove(0);
         ShellCmd::new(command)
-          .args(shell_args)
+          .args(editor_command_args)
           .run(&logger)
           .map_err(|e| format!("failed to open file in editor: {e}"))?;
 
         //upload file again
         ShellCmd::new("scp")
           .arg(download_directory.join(file_name))
-          .arg(osf!(&server.ssh_name) + ":" + server.server_directory_path.join(&file))
+          .arg(&file_source)
           .run(&logger)
           .map_err(|e| format!("failed to re-upload file: {e}"))?;
       }
@@ -429,6 +468,12 @@ fn main() -> Result<(), String> {
   }
 
   Ok(())
+}
+
+fn get_home_directory() -> Result<PathBuf, String> {
+  homedir::my_home()
+    .map_err(|e| format!("Failed to determine home directory: {e}"))
+    .and_then(|home_dir| home_dir.ok_or("Failed to find home directory".to_string()))
 }
 
 fn require_non_empty_servers(servers: &[Server]) -> Result<(), String> {
@@ -483,28 +528,32 @@ fn parse_server_configuration(config_str: &str) -> Result<Vec<Server>, String> {
 #[cfg(test)]
 mod test {
   use crate::parse_server_configuration;
-  use crate::server::Server;
+  use crate::server::{Server, ServerAddress};
+  use std::fs;
   use std::path::PathBuf;
 
   #[test]
   fn test_parse_server_configuration() {
     let servers =
-      parse_server_configuration("foo:bar,fizz:buzz/bizz").expect("valid server configuration");
+      parse_server_configuration("foo:bar,.:fizz/buzz").expect("valid server configuration");
     assert_eq!(
       vec![
         Server {
-          ssh_name: "foo".to_string(),
+          address: ServerAddress::Ssh {
+            ssh_address: "foo".to_string()
+          },
           server_directory_path: PathBuf::from("bar"),
         },
         Server {
-          ssh_name: "fizz".to_string(),
-          server_directory_path: PathBuf::from("buzz/bizz"),
+          address: ServerAddress::Localhost,
+          server_directory_path: PathBuf::from("fizz/buzz"),
         }
       ],
       servers
     );
   }
 
+  /// When we join an absolute path to a relative path, it becomes a relative path
   #[test]
   fn path_experiment() {
     let server_dir = PathBuf::from("steptech");
@@ -512,5 +561,13 @@ mod test {
 
     let joined = server_dir.join(upload_dir);
     assert_eq!(PathBuf::from("/home"), joined);
+  }
+
+  #[test]
+  fn rename_experiment() {
+    fs::rename("test-ressources/files/test", "test-ressources/files/test1")
+      .expect("failed to rename test file");
+    fs::rename("test-ressources/files/test1", "test-ressources/files/test")
+      .expect("failed to rename test1 file back to test");
   }
 }

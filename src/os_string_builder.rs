@@ -98,6 +98,9 @@ macro_rules! osf {
     use $crate::os_string_builder::OsStringBuilder;
     OsStringBuilder::default()
   }};
+  ($s:literal $(,$arg:tt)*) => {
+    osf!() + format!($s, $($arg)*)
+  };
   ($s:expr) => {
     osf!() + $s
   };
@@ -110,6 +113,10 @@ mod test_builder {
   #[test]
   fn test_build() {
     assert_eq!(osf!("foo") + "Bar", "fooBar");
+    assert_eq!(osf!(PathBuf::from("foo")) + "Bar", "fooBar");
+    let o = 'o';
+    assert_eq!(osf!("fo{o}") + "Bar", "fooBar");
+    assert_eq!(osf!("fo{}", o) + "Bar", "fooBar");
   }
 
   #[test]

@@ -17,9 +17,14 @@ Ergo you should be able to connect to your desired servers via ssh and be able t
 ### Environment variable setup example for linux
 
 ```bash
-export MSSH_SERVERS="crea:server/creative2,sky:sky,city:city2"
+export MSSH_SERVERS="crea:server/creative2,sky:sky,city:city2,.:minecraft-server"
 export MSSH_EDITOR="kate -b <file>" #<file> is the placeholder for the file name
 ```
+
+### localhost as server-target
+
+You may also use `.` to refer to your local minecraft server, without having to open the ssh port. You still have to 
+define the server directory though. 
 
 ## Usage
 
@@ -80,4 +85,4 @@ and you will find an executable in `target/release`.
 
 ### Unit tests
 
-In order for the unit tests to pass, you will need `python3`
+In order for the unit tests to pass, you will need `python3`.
