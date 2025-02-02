@@ -7,14 +7,20 @@ pub struct Logger {
 
 macro_rules! define_log_function {
   ($name:ident, $level:ident) => {
-      pub fn $name<S>(&self, message: S) where S: ToString {
-        self.log(LogLevel::$level, message.to_string());
-      }
+    pub fn $name<S>(&self, message: S)
+    where
+      S: ToString,
+    {
+      self.log(LogLevel::$level, message.to_string());
+    }
   };
 }
 
 impl Logger {
-  pub fn log<S>(&self, level: LogLevel, message: S) where S: ToString {
+  pub fn log<S>(&self, level: LogLevel, message: S)
+  where
+    S: ToString,
+  {
     if level >= self.level {
       println!("{}", message.to_string());
     }
@@ -38,9 +44,10 @@ macro_rules! log {
   ($logger:expr, $level:ident, $($args:tt)*) => {
     $logger.$level(format!($($args)*));
   };
-  ($logger:expr, $($args:tt)*) => {
-    log!($logger, info, $($args)*); //TODO better use default level with log function instead of assuming info as default
-  }
+  ($logger:expr, $($args:tt)*) => {{
+    use $crate::logger::LogLevel;
+    $logger.log(LogLevel::default(), format!($($args)*));
+  }};
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+use crate::get_home_directory;
 use std::cell::LazyCell;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
@@ -9,14 +10,14 @@ use std::str::FromStr;
 #[derive(Debug, Clone)]
 pub enum ServerReference {
   Resolved(Server),
-  Name(String),
+  Identifier(String),
 }
 
 impl ServerReference {
-  pub fn get_name(&self) -> &str {
+  pub fn get_identifier(&self) -> &str {
     match self {
-      ServerReference::Resolved(server) => &server.ssh_name,
-      ServerReference::Name(name) => name,
+      ServerReference::Resolved(server) => server.address.identifier(),
+      ServerReference::Identifier(id) => id,
     }
   }
 
@@ -24,7 +25,7 @@ impl ServerReference {
   pub fn resolve(self, configured_servers: &[Server]) -> Option<Server> {
     match self {
       ServerReference::Resolved(server) => Some(server),
-      ServerReference::Name(name) => Self::resolve_server_name(&name, configured_servers),
+      ServerReference::Identifier(name) => Self::resolve_server_name(&name, configured_servers),
     }
   }
 
@@ -36,7 +37,7 @@ impl ServerReference {
   {
     match self {
       ServerReference::Resolved(server) => Some(server),
-      ServerReference::Name(name) => Self::resolve_server_name(&name, provider),
+      ServerReference::Identifier(name) => Self::resolve_server_name(&name, provider),
     }
   }
 
@@ -51,17 +52,17 @@ impl ServerReference {
   {
     match self {
       ServerReference::Resolved(server) => Ok(Some(server)),
-      ServerReference::Name(name) => provider
+      ServerReference::Identifier(name) => provider
         .as_ref()
         .map_err(|e| e.clone())
         .map(|servers| Self::resolve_server_name(&name, servers)),
     }
   }
 
-  fn resolve_server_name(name: &str, servers: &[Server]) -> Option<Server> {
+  fn resolve_server_name(identifier: &str, servers: &[Server]) -> Option<Server> {
     servers
       .iter()
-      .find(|server| server.ssh_name == name)
+      .find(|server| server.address.identifier() == identifier)
       .cloned()
   }
 }
@@ -72,13 +73,13 @@ impl FromStr for ServerReference {
   fn from_str(s: &str) -> Result<Self, Self::Err> {
     Server::from_str(s)
       .map(Self::Resolved)
-      .or_else(|_| Ok(Self::Name(s.to_string())))
+      .or_else(|_| Ok(Self::Identifier(s.to_string())))
   }
 }
 
 impl PartialEq for ServerReference {
   fn eq(&self, other: &Self) -> bool {
-    self.get_name() == other.get_name()
+    self.get_identifier() == other.get_identifier()
   }
 }
 
@@ -86,7 +87,7 @@ impl Eq for ServerReference {}
 
 impl Hash for ServerReference {
   fn hash<H: Hasher>(&self, state: &mut H) {
-    self.get_name().hash(state);
+    self.get_identifier().hash(state);
   }
 }
 
@@ -94,7 +95,7 @@ impl Display for ServerReference {
   fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
     match self {
       ServerReference::Resolved(server) => write!(f, "{}", server),
-      ServerReference::Name(name) => write!(f, "{}", name),
+      ServerReference::Identifier(name) => write!(f, "{}", name),
     }
   }
 }
@@ -112,8 +113,17 @@ impl Error for ServerReferenceParseError {}
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub struct Server {
-  pub ssh_name: String,
+  pub address: ServerAddress,
   pub server_directory_path: PathBuf,
+}
+
+impl Server {
+  pub fn get_name(&self) -> &str {
+    match &self.address {
+      ServerAddress::Ssh { ssh_address } => ssh_address,
+      ServerAddress::Localhost => "this computer",
+    }
+  }
 }
 
 impl FromStr for Server {
@@ -122,22 +132,76 @@ impl FromStr for Server {
   fn from_str(s: &str) -> Result<Self, Self::Err> {
     s.split_once(':')
       .ok_or(ServerParseError::MissingServerDirectory)
-      .map(|(name, directory)| Self {
-        ssh_name: name.to_string(),
-        server_directory_path: PathBuf::from(directory),
+      .and_then(|(identifier, server_directory)| {
+        let address = ServerAddress::from_str(identifier);
+        let mut server_directory_path = PathBuf::from(server_directory);
+        if let ServerAddress::Localhost = &address {
+          let home_directory = get_home_directory()
+            .map_err(|e| ServerParseError::HomeDirectoryRequired { detail_message: e })?;
+          server_directory_path = home_directory.join(&server_directory_path);
+        }
+        Ok(Self {
+          address,
+          server_directory_path,
+        })
       })
   }
 }
 
 impl Display for Server {
   fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-    write!(f, "{}:{}", self.ssh_name, self.server_directory_path.to_string_lossy())
+    write!(
+      f,
+      "{}{}",
+      match &self.address {
+        ServerAddress::Ssh { ssh_address } => format!("{ssh_address}:"),
+        ServerAddress::Localhost => "".to_string(),
+      },
+      self.server_directory_path.to_string_lossy()
+    )
+  }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+pub enum ServerAddress {
+  Ssh { ssh_address: String },
+  Localhost,
+}
+
+impl ServerAddress {
+  pub fn ssh<S>(ssh_address: S) -> Self
+  where
+    S: ToString,
+  {
+    Self::Ssh {
+      ssh_address: ssh_address.to_string(),
+    }
+  }
+
+  pub fn from_str<S>(s: S) -> Self
+  where
+    S: ToString,
+  {
+    let s = s.to_string();
+    if s == "." {
+      Self::Localhost
+    } else {
+      Self::ssh(s)
+    }
+  }
+
+  pub fn identifier(&self) -> &str {
+    match self {
+      ServerAddress::Ssh { ssh_address } => ssh_address,
+      ServerAddress::Localhost => ".",
+    }
   }
 }
 
 #[derive(Debug)]
 pub enum ServerParseError {
   MissingServerDirectory,
+  HomeDirectoryRequired { detail_message: String },
 }
 
 impl Display for ServerParseError {
@@ -150,6 +214,10 @@ impl Display for ServerParseError {
           double colon to point to the home directory, e.g: 'lobby:'"
         )
       }
+      ServerParseError::HomeDirectoryRequired { detail_message } => write!(
+        f,
+        "localhost requires home directory, but: {detail_message}"
+      ),
     }
   }
 }
@@ -158,23 +226,24 @@ impl Error for ServerParseError {}
 
 #[cfg(test)]
 mod test_server_reference {
-  use crate::server::{Server, ServerReference};
+  use crate::server::{Server, ServerAddress, ServerReference};
   use std::path::PathBuf;
   use std::str::FromStr;
 
   #[test]
   fn test_from_str() {
     assert_eq!(
-      ServerReference::Name("foo".to_string()),
+      ServerReference::Identifier("foo".to_string()),
       ServerReference::from_str("foo").unwrap()
     );
     assert_eq!(
       ServerReference::Resolved(Server {
-        ssh_name: "crea".to_string(),
+        address: ServerAddress::Ssh {
+          ssh_address: "crea".to_string()
+        },
         server_directory_path: PathBuf::from("server/creative2")
       }),
       ServerReference::from_str("crea:server/creative2").unwrap()
     );
   }
 }
-

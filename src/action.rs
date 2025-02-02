@@ -12,7 +12,7 @@ pub struct ServerActions<'a> {
 
 impl Display for ServerActions<'_> {
   fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-    write!(f, "{}: ({})", self.server.ssh_name, self.working_directory.to_string_lossy())?;
+    write!(f, "{}: ({})", self.server.get_name(), self.working_directory.to_string_lossy())?;
     for action in &self.actions {
       write!(f, "\n{}", action)?;
     }
