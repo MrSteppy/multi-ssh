@@ -19,10 +19,6 @@ impl TryFrom<PathBuf> for FileNameInfo {
   type Error = FileInfoError;
 
   fn try_from(file: PathBuf) -> Result<Self, Self::Error> {
-    if !file.is_file() {
-      return Err(FileInfoError::NotAFile);
-    }
-
     let file_name = file.file_name().ok_or(FileInfoError::NotAFile)?;
     let file_name = file_name
       .to_str()
