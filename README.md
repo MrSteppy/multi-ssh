@@ -52,6 +52,8 @@ Upload a new version of the MineZ plugin from the MineZ-Dev and keep backups of 
 multi-ssh minez -u -S minez-dev plugins/MineZ-3.0.jar -a 
 ```
 
+Upload of multiple files is also supported.
+
 The program will show you an overview of what it will be doing before actually performing any of the actions:
 ```
 minez (minez3/plugins):
