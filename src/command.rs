@@ -1,27 +1,34 @@
 use crate::log;
 use crate::logger::{LogLevel, Logger};
 use std::error::Error;
-use std::fmt::{Display, Formatter};
+use std::fmt::{Debug, Display, Formatter};
 use std::io;
 use std::iter::once;
 use std::process::{Command, ExitStatus, Output};
 
 pub trait LogRunnable {
-  fn run(&mut self, logger: &Logger) -> Result<(), SpecificExecutionError>;
-  fn collect_output(&mut self) -> Result<Output, SpecificExecutionError>;
-  //TODO collect_full_output
+  fn run(&mut self, logger: &Logger) -> Result<(), CommandSpecificError<ExecutionError>>;
+  fn collect_output(&mut self) -> Result<Output, CommandSpecificError<ExecutionError>>;
+  fn collect_full_output(&mut self) -> Result<Output, CommandSpecificError<StartError>>;
 }
 
 impl LogRunnable for Command {
-  fn run(&mut self, logger: &Logger) -> Result<(), SpecificExecutionError> {
-    run(self, logger).map_err(|error| SpecificExecutionError {
+  fn run(&mut self, logger: &Logger) -> Result<(), CommandSpecificError<ExecutionError>> {
+    run(self, logger).map_err(|error| CommandSpecificError {
       command: self,
       error,
     })
   }
 
-  fn collect_output(&mut self) -> Result<Output, SpecificExecutionError> {
-    collect_output(self, None).map_err(|error| SpecificExecutionError {
+  fn collect_output(&mut self) -> Result<Output, CommandSpecificError<ExecutionError>> {
+    collect_output(self, None).map_err(|error| CommandSpecificError {
+      command: self,
+      error,
+    })
+  }
+
+  fn collect_full_output(&mut self) -> Result<Output, CommandSpecificError<StartError>> {
+    collect_full_output(self).map_err(|error| CommandSpecificError {
       command: self,
       error,
     })
@@ -47,7 +54,7 @@ fn collect_output(
   command: &mut Command,
   logger: Option<&Logger>,
 ) -> Result<Output, ExecutionError> {
-  let output = command.output()?; //pipes stdout and stderr automatically
+  let output = collect_full_output(command)?;
   if !output.status.success() {
     if let Some(logger) = logger {
       log!(logger, error, "{}", String::from_utf8_lossy(&output.stdout));
@@ -58,13 +65,20 @@ fn collect_output(
   Ok(output)
 }
 
-#[derive(Debug)]
-pub struct SpecificExecutionError<'a> {
-  pub command: &'a Command,
-  pub error: ExecutionError,
+fn collect_full_output(command: &mut Command) -> Result<Output, StartError> {
+  Ok(command.output()?)
 }
 
-impl Display for SpecificExecutionError<'_> {
+#[derive(Debug)]
+pub struct CommandSpecificError<'a, E> {
+  pub command: &'a Command,
+  pub error: E,
+}
+
+impl<E> Display for CommandSpecificError<'_, E>
+where
+  E: Display,
+{
   fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
     write!(
       f,
@@ -76,22 +90,52 @@ impl Display for SpecificExecutionError<'_> {
 }
 
 fn command_to_string(command: &Command) -> String {
-  once(command.get_program().to_string_lossy())
-    .chain(command.get_args().map(|arg| arg.to_string_lossy()))
+  once(command.get_program().to_string_lossy().to_string())
+    .chain(command.get_args().map(|arg| {
+      let arg_str = arg.to_string_lossy();
+      if arg_str.contains(' ') {
+        format!("\"{arg_str}\"")
+      } else {
+        arg_str.to_string()
+      }
+    }))
     .collect::<Vec<_>>()
     .join(" ")
 }
 
-impl Error for SpecificExecutionError<'_> {}
+impl<E> Error for CommandSpecificError<'_, E> where E: Debug + Display {}
+
+#[derive(Debug)]
+pub struct StartError(io::Error);
+
+impl From<io::Error> for StartError {
+  fn from(value: io::Error) -> Self {
+    StartError(value)
+  }
+}
+
+impl Display for StartError {
+  fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    write!(f, "Failed to start command: {}", self.0)
+  }
+}
+
+impl Error for StartError {}
 
 #[derive(Debug)]
 pub enum ExecutionError {
-  StartError(io::Error),
+  StartError(StartError),
   BadExitStatus(ExitStatus),
 }
 
 impl From<io::Error> for ExecutionError {
   fn from(value: io::Error) -> Self {
+    Self::StartError(StartError(value))
+  }
+}
+
+impl From<StartError> for ExecutionError {
+  fn from(value: StartError) -> Self {
     Self::StartError(value)
   }
 }
@@ -105,10 +149,8 @@ impl From<ExitStatus> for ExecutionError {
 impl Display for ExecutionError {
   fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
     match self {
-      ExecutionError::StartError(e) => write!(f, "Failed to start command: {}", e),
-      ExecutionError::BadExitStatus(status) => {
-        write!(f, "Command failed with {}", status)
-      }
+      ExecutionError::StartError(e) => Display::fmt(e, f),
+      ExecutionError::BadExitStatus(status) => write!(f, "Command failed with {}", status),
     }
   }
 }
@@ -117,7 +159,7 @@ impl Error for ExecutionError {}
 
 #[cfg(test)]
 mod test {
-  use crate::command::{ExecutionError, LogRunnable, SpecificExecutionError};
+  use crate::command::{CommandSpecificError, ExecutionError, LogRunnable};
   use crate::logger::Logger;
   use std::path::PathBuf;
   use std::process::Command;
@@ -126,7 +168,7 @@ mod test {
   fn test_unknown_command() {
     let mut command = Command::new("python7");
     let Err(
-      e @ SpecificExecutionError {
+      e @ CommandSpecificError {
         error: ExecutionError::StartError(_),
         ..
       },
@@ -143,7 +185,7 @@ mod test {
   fn test_error() {
     let mut command = Command::new("python3");
     let Err(
-      e @ SpecificExecutionError {
+      e @ CommandSpecificError {
         error: ExecutionError::BadExitStatus(_),
         ..
       },

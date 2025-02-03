@@ -6,7 +6,7 @@ mod os_string_builder;
 mod server;
 
 use crate::action::{Action, FileAction, ServerActions};
-use crate::command::{ExecutionError, LogRunnable, SpecificExecutionError};
+use crate::command::{CommandSpecificError, ExecutionError, LogRunnable};
 use crate::file::{FileMatcher, FileNameInfo};
 use crate::logger::{LogLevel, Logger};
 use crate::os_string_builder::ReplaceWithOsStr;
@@ -216,7 +216,7 @@ fn main() -> Result<(), String> {
                 .collect::<Vec<_>>()
                 .join(&OsString::from(","))
               + "}";
-            
+
             //TODO handle bad exit status
             let realpath_output = ShellCmd::new("ssh")
               .arg(ssh_address)
@@ -234,17 +234,12 @@ fn main() -> Result<(), String> {
               check_file_exists_on_server(file, ssh_address, &file_server.server_directory_path)?;
             }
           }
-          ServerAddress::Localhost => {
-            for file in &files {
-              check_local_file_exists(file_server.server_directory_path.join(file))?;
-            }
-          }
+          ServerAddress::Localhost => files
+            .iter()
+            .map(|file| file_server.server_directory_path.join(file))
+            .try_for_each(check_local_file_exists)?,
         },
-        None => {
-          for file in &files {
-            check_local_file_exists(file)?;
-          }
-        }
+        None => files.iter().try_for_each(check_local_file_exists)?,
       }
 
       let file_details = files
@@ -587,7 +582,7 @@ where
     .collect_output()
   {
     Ok(_) => Ok(()), //file exists on file server
-    Err(SpecificExecutionError {
+    Err(CommandSpecificError {
       error: ExecutionError::BadExitStatus(_), //test failed
       ..
     }) => Err(format!(
