@@ -2,6 +2,7 @@ use crate::get_home_directory;
 use std::cell::LazyCell;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
+use std::fs;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::path::PathBuf;
@@ -71,7 +72,7 @@ impl FromStr for ServerReference {
   type Err = ServerReferenceParseError;
 
   fn from_str(s: &str) -> Result<Self, Self::Err> {
-    Server::from_str(s)
+    Server::from_str(s, RelativeLocalPathAnker::CurrentDirectory)
       .map(Self::Resolved)
       .or_else(|_| Ok(Self::Identifier(s.to_string())))
   }
@@ -124,22 +125,28 @@ impl Server {
       ServerAddress::Localhost => "this computer",
     }
   }
-}
 
-impl FromStr for Server {
-  type Err = ServerParseError;
-
-  fn from_str(s: &str) -> Result<Self, Self::Err> {
+  pub fn from_str(
+    s: &str,
+    relative_local_path_anker: RelativeLocalPathAnker,
+  ) -> Result<Self, ServerParseError> {
     s.split_once(':')
       .ok_or(ServerParseError::MissingServerDirectory)
       .and_then(|(identifier, server_directory)| {
         let address = ServerAddress::from_str(identifier);
-        let mut server_directory_path = PathBuf::from(server_directory);
-        if let ServerAddress::Localhost = &address {
-          let home_directory = get_home_directory()
-            .map_err(|e| ServerParseError::HomeDirectoryRequired { detail_message: e })?;
-          server_directory_path = home_directory.join(&server_directory_path);
-        }
+        let server_directory_path = match &address {
+          ServerAddress::Ssh { .. } => PathBuf::from(server_directory),
+          ServerAddress::Localhost => fs::canonicalize(match relative_local_path_anker {
+            RelativeLocalPathAnker::Home => {
+              let home_directory = get_home_directory()
+                .map_err(|e| ServerParseError::HomeDirectoryRequired { detail_message: e })?;
+              home_directory.join(server_directory)
+            }
+            RelativeLocalPathAnker::CurrentDirectory => PathBuf::from(server_directory),
+          })
+          .map_err(|_| ServerParseError::ServerDirectoryNonExistent)?,
+        };
+
         Ok(Self {
           address,
           server_directory_path,
@@ -160,6 +167,12 @@ impl Display for Server {
       self.server_directory_path.to_string_lossy()
     )
   }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+pub enum RelativeLocalPathAnker {
+  Home,
+  CurrentDirectory,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
@@ -201,6 +214,7 @@ impl ServerAddress {
 #[derive(Debug)]
 pub enum ServerParseError {
   MissingServerDirectory,
+  ServerDirectoryNonExistent,
   HomeDirectoryRequired { detail_message: String },
 }
 
@@ -218,6 +232,9 @@ impl Display for ServerParseError {
         f,
         "localhost requires home directory, but: {detail_message}"
       ),
+      ServerParseError::ServerDirectoryNonExistent => {
+        write!(f, "The specified server directory doesn't exist")
+      }
     }
   }
 }

@@ -6,18 +6,20 @@ mod os_string_builder;
 mod server;
 
 use crate::action::{Action, FileAction, ServerActions};
-use crate::command::{ExecutionError, LogRunnable, SpecificExecutionError};
+use crate::command::{CommandSpecificError, ExecutionError, LogRunnable};
 use crate::file::{FileMatcher, FileNameInfo};
 use crate::logger::{LogLevel, Logger};
 use crate::os_string_builder::ReplaceWithOsStr;
-use crate::server::ServerAddress;
+use crate::server::{RelativeLocalPathAnker, ServerAddress};
 use clap::{Parser, Subcommand, ValueEnum};
 use lazy_regex::{lazy_regex, Lazy, Regex};
 use server::{Server, ServerReference};
 use std::cell::LazyCell;
+use std::ffi::OsStr;
 use std::hash::Hash;
 use std::io::Write;
 use std::iter::once;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::{env, fs, io};
@@ -178,14 +180,15 @@ fn main() -> Result<(), String> {
 
   match args.command {
     Command::Upload {
-      files,
+      mut files,
       file_server,
       old_version_policy,
-      upload_directory,
+      mut upload_directory,
       no_confirm,
       file_name,
     } => {
       require_non_empty_servers(&servers)?;
+      require_non_empty(&files, "files to upload")?;
       start_ssh_agent(&logger)?;
 
       //resolve file server
@@ -204,21 +207,44 @@ fn main() -> Result<(), String> {
       match &file_server {
         Some(file_server) => match &file_server.address {
           ServerAddress::Ssh { ssh_address } => {
-            for file in &files {
-              check_file_exists_on_server(file, ssh_address, &file_server.server_directory_path)?;
-            }
+            //canonicalize remote files -> also makes sure they exist
+            files = files
+              .iter()
+              .map(|file| {
+                let output = ShellCmd::new("ssh")
+                  .arg(ssh_address)
+                  .arg(osf!("realpath -e ") + file_server.server_directory_path.join(file))
+                  .collect_full_output()
+                  .map_err(|e| format!("Failed to canonicalize files: {e}"))?;
+
+                if !output.status.success() {
+                  Err(format!(
+                    "Path doesn't match any files on file-server: {}",
+                    file.to_string_lossy()
+                  ))?;
+                }
+
+                let denoted_files = output
+                  .stdout
+                  .split(|&b| b == b'\n') //split at line breaks
+                  .filter(|bytes| !bytes.is_empty()) //needed since realpath sometimes gives us empty lines
+                  .map(|bytes| PathBuf::from(OsStr::from_bytes(bytes)))
+                  .collect::<Vec<_>>();
+
+                Ok(denoted_files)
+              })
+              .collect::<Result<Vec<_>, String>>()?
+              .into_iter()
+              .flatten()
+              .collect();
+            log!(logger, debug, "canonical files: {files:?}");
           }
-          ServerAddress::Localhost => {
-            for file in &files {
-              check_local_file_exists(file_server.server_directory_path.join(file))?;
-            }
-          }
+          ServerAddress::Localhost => files
+            .iter()
+            .map(|file| file_server.server_directory_path.join(file))
+            .try_for_each(check_local_file_exists)?,
         },
-        None => {
-          for file in &files {
-            check_local_file_exists(file)?;
-          }
-        }
+        None => files.iter().try_for_each(check_local_file_exists)?,
       }
 
       let file_details = files
@@ -234,6 +260,15 @@ fn main() -> Result<(), String> {
       let actions = servers
         .iter()
         .map(|server| {
+          //on local server canonicalize upload_directory
+          if let ServerAddress::Localhost = &server.address {
+            //create upload directory if it doesn't exist
+            fs::create_dir_all(&upload_directory)
+              .map_err(|e| format!("Failed to create upload-directory: {e}"))?;
+
+            upload_directory = fs::canonicalize(&upload_directory)
+              .map_err(|e| format!("failed to resolve upload-directory: {e}"))?;
+          }
           let working_directory = server.server_directory_path.join(&upload_directory);
           Ok(ServerActions {
             server,
@@ -535,6 +570,7 @@ where
   Ok(())
 }
 
+#[allow(dead_code)]
 fn check_file_exists_on_server<P, S, D>(
   path: P,
   ssh_address: S,
@@ -552,11 +588,11 @@ where
     .collect_output()
   {
     Ok(_) => Ok(()), //file exists on file server
-    Err(SpecificExecutionError {
+    Err(CommandSpecificError {
       error: ExecutionError::BadExitStatus(_), //test failed
       ..
     }) => Err(format!(
-      "File '{}' doesn't exist on file server",
+      "File '{}' doesn't exist on file-server",
       full_path.to_string_lossy()
     )),
     Err(e) => Err(format!(
@@ -571,12 +607,17 @@ fn get_home_directory() -> Result<PathBuf, String> {
     .and_then(|home_dir| home_dir.ok_or("Failed to find home directory".to_string()))
 }
 
-fn require_non_empty_servers(servers: &[Server]) -> Result<(), String> {
-  if servers.is_empty() {
-    Err("You did not provide any servers for this operation. Please see --help".to_string())
-  } else {
-    Ok(())
+fn require_non_empty_servers<T>(servers: &[T]) -> Result<(), String> {
+  require_non_empty(servers, "servers for this operation")
+}
+
+fn require_non_empty<T>(slice: &[T], slice_name: &str) -> Result<(), String> {
+  if slice.is_empty() {
+    Err(format!(
+      "You did not provide any {slice_name}. Please see --help"
+    ))?
   }
+  Ok(())
 }
 
 fn start_ssh_agent(logger: &Logger) -> Result<(), String> {
@@ -614,7 +655,7 @@ fn parse_server_configuration(config_str: &str) -> Result<Vec<Server>, String> {
   config_str
     .split(',')
     .map(|server_entry| {
-      Server::from_str(server_entry)
+      Server::from_str(server_entry, RelativeLocalPathAnker::Home)
         .map_err(|e| format!("Invalid server entry '{server_entry}': {e}"))
     })
     .collect()
@@ -658,11 +699,18 @@ mod test {
     assert_eq!(PathBuf::from("/home"), joined);
   }
 
+  /// When renaming a file in a folder, the folder is relevant in the new name
   #[test]
   fn rename_experiment() {
     fs::rename("test-ressources/files/test", "test-ressources/files/test1")
       .expect("failed to rename test file");
     fs::rename("test-ressources/files/test1", "test-ressources/files/test")
       .expect("failed to rename test1 file back to test");
+  }
+
+  #[test]
+  fn mkdir_experiment() {
+    fs::create_dir_all("./test-ressources/files/../python")
+      .expect("failed to create directory with relative path");
   }
 }

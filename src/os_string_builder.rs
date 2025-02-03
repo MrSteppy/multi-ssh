@@ -2,6 +2,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt::{Debug, Formatter};
 use std::hash::{Hash, Hasher};
 use std::ops::{Add, AddAssign};
+use std::path::Path;
 
 pub trait ReplaceWithOsStr<'a, Pattern = &'a str> {
   #[must_use]
@@ -52,6 +53,12 @@ impl Debug for OsStringBuilder {
 
 impl AsRef<OsStr> for OsStringBuilder {
   fn as_ref(&self) -> &OsStr {
+    self.result.as_ref()
+  }
+}
+
+impl AsRef<Path> for OsStringBuilder {
+  fn as_ref(&self) -> &Path {
     self.result.as_ref()
   }
 }
