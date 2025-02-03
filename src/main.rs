@@ -3,23 +3,24 @@ mod command;
 mod file;
 mod logger;
 mod os_string_builder;
+mod os_str_extension;
 mod server;
 
 use crate::action::{Action, FileAction, ServerActions};
 use crate::command::{CommandSpecificError, ExecutionError, LogRunnable};
 use crate::file::{FileMatcher, FileNameInfo};
 use crate::logger::{LogLevel, Logger};
+use crate::os_str_extension::OsStrExtension;
 use crate::os_string_builder::ReplaceWithOsStr;
 use crate::server::{RelativeLocalPathAnker, ServerAddress};
 use clap::{Parser, Subcommand, ValueEnum};
 use lazy_regex::{lazy_regex, Lazy, Regex};
 use server::{Server, ServerReference};
 use std::cell::LazyCell;
-use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::hash::Hash;
 use std::io::Write;
 use std::iter::once;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::{env, fs, io};
@@ -232,11 +233,11 @@ fn main() -> Result<(), String> {
                   ))?;
                 }
 
-                let denoted_files = output
-                  .stdout
-                  .split(|&b| b == b'\n') //split at line breaks
+                let denoted_files = osstring_from_ssh_output(output.stdout)
+                  .split(b'\n') //split at line breaks
+                  .into_iter()
                   .filter(|bytes| !bytes.is_empty()) //needed since realpath sometimes gives us empty lines
-                  .map(|bytes| PathBuf::from(OsStr::from_bytes(bytes)))
+                  .map(PathBuf::from)
                   .collect::<Vec<_>>();
 
                 Ok(denoted_files)
@@ -292,28 +293,48 @@ fn main() -> Result<(), String> {
           Ok(ServerActions {
             server,
             actions: {
-              let mut ls_command = match &server.address {
-                ServerAddress::Ssh { ssh_address } => {
-                  let mut cmd = ShellCmd::new("ssh");
-                  cmd.arg(ssh_address).arg(osf!("ls ") + &working_directory);
-                  cmd
-                }
-                ServerAddress::Localhost => {
-                  let mut cmd = ShellCmd::new("ls");
-                  cmd.arg(&working_directory);
-                  cmd
-                }
+              let present_file_names: Vec<OsString> = match &server.address {
+                ServerAddress::Ssh { ssh_address } => osstring_from_ssh_output(
+                  ShellCmd::new("ls")
+                    .arg(ssh_address)
+                    .arg(osf!("ls ") + &working_directory)
+                    .collect_output()
+                    .map_err(|e| {
+                      format!(
+                        "Failed to query present files on server {}: {e}",
+                        server.get_name()
+                      )
+                    })?
+                    .stdout,
+                )
+                .split(b'\n')
+                .into_iter()
+                .map(OsString::from)
+                .collect(),
+                ServerAddress::Localhost => fs::read_dir(&working_directory)
+                  .map_err(|e| format!("Failed to get files in working directory: {e}"))?
+                  .map(|entry| entry.map_err(|e| format!("Failed to access directory entry: {e}")))
+                  .collect::<Result<Vec<_>, _>>()?
+                  .into_iter()
+                  .filter_map(|entry| {
+                    if entry.path().is_file() {
+                      Some(entry.file_name())
+                    } else {
+                      None
+                    }
+                  })
+                  .collect(),
               };
-              let ls_output = ls_command
-                .collect_output()
-                .map_err(|e| format!("failed to query files: {e}"))?;
-              let ls_output = String::from_utf8_lossy(&ls_output.stdout);
 
               file_details
                 .iter()
                 .flat_map(|(file, file_name_info)| {
-                  let mut file_matcher =
-                    FileMatcher::from(file_name.as_ref().unwrap_or(&file_name_info.name));
+                  let mut file_matcher = FileMatcher::from(
+                    file_name
+                      .as_ref()
+                      .map(OsString::from)
+                      .unwrap_or(file_name_info.name.to_os_string()),
+                  );
                   if let Some(extension) = file_name_info.extension.as_ref() {
                     file_matcher = file_matcher.and_extension(extension);
                   }
@@ -322,39 +343,53 @@ fn main() -> Result<(), String> {
 
                   let add_action = FileAction::new(file, Action::Add).expect("path points to file");
 
-                  let mut ls_lines = ls_output.lines();
-
-                  if pure && ls_lines.clone().any(|file| file == file_name) {
-                    log!(logger, debug, "file is already present on {}: {}", server.get_name(), file_name);
+                  if pure && present_file_names.iter().any(|file| *file == file_name) {
+                    log!(
+                      logger,
+                      debug,
+                      "file is already present on {}: {}",
+                      server.get_name(),
+                      file_name.to_string_lossy()
+                    );
                     return vec![]; //ignore that file, since it is already present
                   }
 
                   match old_version_policy {
                     OldVersionPolicy::Ignore => {
-                      if !ls_lines.any(|file| file == file_name) {
+                      if !present_file_names.iter().any(|file| *file == file_name) {
                         vec![add_action] //file doesn't exist yet
                       } else {
                         vec![FileAction::new(&file_name, Action::Replace)
                           .expect("path points to file")]
                       }
                     }
-                    OldVersionPolicy::Archive => ls_lines
+                    OldVersionPolicy::Archive => present_file_names
+                      .iter()
                       .filter(|file| file_matcher.matches(file))
                       .map(|file| {
                         FileAction::new(
                           file,
-                          Action::rename(format!("{file}{}", file.chars().last().unwrap_or('1'))),
+                          Action::rename(
+                            osf!(file)
+                              + file
+                                .to_string_lossy()
+                                .chars()
+                                .last()
+                                .unwrap_or('1')
+                                .to_string(),
+                          ),
                         )
                         .expect("path points to file")
                       })
                       .chain(once(add_action))
                       .collect(),
                     OldVersionPolicy::Delete => {
-                      let mut actions = ls_lines
+                      let mut actions = present_file_names
+                        .iter()
                         .filter(|file| file_matcher.matches(file))
                         .map(|file| {
                           //special case -> file has the same name as current file, then we just need to replace it
-                          if file == file_name {
+                          if *file == file_name {
                             FileAction::new(file, Action::Replace).expect("path points to file")
                           } else {
                             FileAction::new(file, Action::Delete).expect("path points to file")
@@ -587,6 +622,20 @@ fn main() -> Result<(), String> {
   }
 
   Ok(())
+}
+
+fn osstring_from_ssh_output(output: Vec<u8>) -> OsString {
+  #[cfg(unix)]
+  {
+    use std::os::unix::ffi::OsStringExt;
+    OsString::from_vec(output)
+  }
+
+  #[cfg(windows)]
+  {
+    use std::os::windows::ffi::OsStringExt;
+    OsString::from_wide(output.iter().map(|&b| b as u16).collect())
+  }
 }
 
 fn check_local_file_exists<P>(path: P) -> Result<(), String>
