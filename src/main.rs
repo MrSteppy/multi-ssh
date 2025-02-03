@@ -359,7 +359,7 @@ fn main() -> Result<(), String> {
                       //TODO avoid lossy match
                       present_file_names
                         .iter()
-                        .filter(|file| file_matcher.matches(&file.to_string_lossy()))
+                        .filter(|file| file_matcher.matches(file))
                         .map(|file| {
                           FileAction::new(
                             file,
@@ -377,7 +377,7 @@ fn main() -> Result<(), String> {
                     OldVersionPolicy::Delete => {
                       //TODO avoid lossy match
                       let mut actions = present_file_names.iter()
-                        .filter(|file| file_matcher.matches(&file.to_string_lossy()))
+                        .filter(|file| file_matcher.matches(file))
                         .map(|file| {
                           //special case -> file has the same name as current file, then we just need to replace it
                           if *file == file_name {
