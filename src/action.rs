@@ -72,7 +72,12 @@ pub enum Action {
 }
 
 impl Action {
-  pub fn rename<S>(new_name: S) -> Self where S: AsRef<OsStr> {
-    Self::Rename {new_name: new_name.as_ref().to_owned()}
+  pub fn rename<S>(new_name: S) -> Self
+  where
+    S: AsRef<OsStr>,
+  {
+    Self::Rename {
+      new_name: new_name.as_ref().to_owned(),
+    }
   }
 }
