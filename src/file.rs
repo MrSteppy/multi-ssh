@@ -1,4 +1,4 @@
-use crate::os_string_extension::OsStrExtension;
+use crate::os_str_extension::OsStrExtension;
 use crate::osf;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};

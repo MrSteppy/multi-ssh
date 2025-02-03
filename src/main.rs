@@ -3,15 +3,15 @@ mod command;
 mod file;
 mod logger;
 mod os_string_builder;
-mod os_string_extension;
+mod os_str_extension;
 mod server;
 
 use crate::action::{Action, FileAction, ServerActions};
 use crate::command::{CommandSpecificError, ExecutionError, LogRunnable};
 use crate::file::{FileMatcher, FileNameInfo};
 use crate::logger::{LogLevel, Logger};
+use crate::os_str_extension::OsStrExtension;
 use crate::os_string_builder::ReplaceWithOsStr;
-use crate::os_string_extension::OsStrExtension;
 use crate::server::{RelativeLocalPathAnker, ServerAddress};
 use clap::{Parser, Subcommand, ValueEnum};
 use lazy_regex::{lazy_regex, Lazy, Regex};
