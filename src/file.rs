@@ -2,6 +2,7 @@ use std::error::Error;
 use std::fmt::{Display, Formatter};
 use std::path::PathBuf;
 
+//TODO this whole structure should probably use OsString instead of String
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub struct FileNameInfo {
   pub name: String,
@@ -82,6 +83,7 @@ impl Display for FileInfoError {
 
 impl Error for FileInfoError {}
 
+//TODO this structure should probably work with OsString instead of String
 #[derive(Debug, Clone)]
 pub struct FileMatcher {
   name: String,
@@ -108,7 +110,7 @@ impl FileMatcher {
       ..self
     }
   }
-
+  
   pub fn matches(&self, file_name: &str) -> bool {
     file_name.starts_with(&self.name)
       && self
