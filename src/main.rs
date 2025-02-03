@@ -299,6 +299,7 @@ fn main() -> Result<(), String> {
                   cmd
                 }
                 ServerAddress::Localhost => {
+                  //TODO don't use shell command on localhost, this will fail on windows
                   let mut cmd = ShellCmd::new("ls");
                   cmd.arg(&working_directory);
                   cmd
