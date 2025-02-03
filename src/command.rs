@@ -9,6 +9,7 @@ use std::process::{Command, ExitStatus, Output};
 pub trait LogRunnable {
   fn run(&mut self, logger: &Logger) -> Result<(), SpecificExecutionError>;
   fn collect_output(&mut self) -> Result<Output, SpecificExecutionError>;
+  //TODO collect_full_output
 }
 
 impl LogRunnable for Command {
