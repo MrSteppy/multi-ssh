@@ -295,7 +295,7 @@ fn main() -> Result<(), String> {
             actions: {
               let present_file_names: Vec<OsString> = match &server.address {
                 ServerAddress::Ssh { ssh_address } => osstring_from_ssh_output(
-                  ShellCmd::new("ls")
+                  ShellCmd::new("ssh")
                     .arg(ssh_address)
                     .arg(osf!("ls ") + &working_directory)
                     .collect_output()
