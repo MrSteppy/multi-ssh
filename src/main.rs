@@ -25,7 +25,6 @@ use std::hash::Hash;
 use std::io::Write;
 use std::iter::once;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::{env, fs, io};
 
 const SERVERS_ENV_VAR: &str = "MSSH_SERVERS";
@@ -49,9 +48,8 @@ pub struct Args {
   #[command(subcommand)]
   command: Command,
   /// The ssh names and optionally home directories of the servers to perform the action on
-  //TODO from_str always uses Prod environment -> handwrite that section
-  #[arg(num_args = 0.., value_parser = ServerReference::from_str)]
-  servers: Vec<ServerReference>,
+  #[arg(num_args = 0..)]
+  servers: Vec<String>,
   /// How verbose logging output should be
   #[arg(long, default_value = "info", conflicts_with_all = ["quiet", "info"])]
   log_level: LogLevel,
@@ -75,7 +73,7 @@ enum Command {
     /// When this option is set, the file path must be absolute, or relative to the server directory.
     /// The upload-directory has no influence on where the file will be taken from.
     #[arg(short = 'S', long)]
-    file_server: Option<ServerReference>,
+    file_server: Option<String>,
     /// How to handle older versions of the file
     #[arg(short = 'a', long, default_value = "delete", default_missing_value = "archive", num_args = 0..=1)]
     old_version_policy: OldVersionPolicy,
@@ -156,7 +154,7 @@ where
   }
 
   pub fn run_with_args(&mut self, args: Args) -> Result<(), String> {
-    let env = &mut self.environment;
+    let _env = &mut self.environment;
 
     let logger = Logger {
       //all the below options are conflicting with each other so an if else is fine
@@ -172,7 +170,13 @@ where
     let mut configured_servers = LazyCell::new(|| self.parse_server_configuration_from_env());
     let servers = args
       .servers
-      .iter()
+      .into_iter()
+      .map(|ref_str| {
+        ServerReference::from_str(&ref_str, || self.get_home_directory())
+          .map_err(|e| format!("Invalid server reference '{ref_str}': {e}"))
+      })
+      .collect::<Result<Vec<_>, _>>()?
+      .into_iter()
       .map(|server_reference| {
         let server_identifier = server_reference.get_identifier();
         server_reference
@@ -203,7 +207,10 @@ where
 
         //resolve file server
         let file_server = match file_server {
-          Some(server_reference) => {
+          Some(ref_str) => {
+            let server_reference =
+              ServerReference::from_str(&ref_str, || self.get_home_directory())
+                .map_err(|e| format!("Invalid file-server reference '{ref_str}': {e}"))?;
             let file_server_identifier = server_reference.get_identifier().to_string();
             let server = server_reference.try_resolve_lazy(&mut configured_servers)
               .map_err(|e| format!("Can't resolve server directory for file-server '{file_server_identifier}': {e}"))?
@@ -569,7 +576,12 @@ where
               download_directory.to_string_lossy()
             );
 
-            if !args.quiet && self.confirm(format!("{duplication_notification}. Do you want to replace it?"), false) {
+            if !args.quiet
+              && self.confirm(
+                format!("{duplication_notification}. Do you want to replace it?"),
+                false,
+              )
+            {
               break 'duplicate_check;
             }
 
