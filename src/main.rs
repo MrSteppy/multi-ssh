@@ -141,24 +141,6 @@ enum OldVersionPolicy {
   Delete,
 }
 
-//TODO IO would also need to be handled by the environment
-
-#[macro_export]
-macro_rules! input {
-  ($prompt: tt) => {{
-    print!($prompt);
-    io::stdout().flush().expect("failed to flush stdout");
-    let mut buf = String::new();
-    io::stdin()
-      .read_line(&mut buf)
-      .expect("failed to read stdin");
-    buf.trim().to_string()
-  }};
-  () => {
-    input!()
-  };
-}
-
 #[derive(Debug, Default)]
 pub struct Application<E> {
   pub environment: E,
@@ -168,12 +150,14 @@ impl<E> Application<E>
 where
   E: Environment,
 {
-  pub fn run(&self) -> Result<(), String> {
+  pub fn run(&mut self) -> Result<(), String> {
     let args = Args::try_parse_from(self.environment.args_os()).map_err(|e| e.to_string())?;
     self.run_with_args(args)
   }
 
-  pub fn run_with_args(&self, args: Args) -> Result<(), String> {
+  pub fn run_with_args(&mut self, args: Args) -> Result<(), String> {
+    let env = &mut self.environment;
+
     let logger = Logger {
       //all the below options are conflicting with each other so an if else is fine
       level: if args.quiet {
@@ -216,7 +200,6 @@ where
       } => {
         Self::require_non_empty_servers(&servers)?;
         Self::require_non_empty(&files, "files to upload")?;
-        self.start_ssh_agent(&logger)?;
 
         //resolve file server
         let file_server = match file_server {
@@ -229,6 +212,8 @@ where
           }
           None => None,
         };
+
+        self.start_ssh_agent(&logger)?;
 
         //make sure files exist
         match &file_server {
@@ -448,14 +433,9 @@ where
           }
         }
 
-        if !no_confirm {
-          match input!("Continue? [Y|n] ").to_lowercase().as_str() {
-            "n" | "no" => {
-              log!(logger, "Aborting...");
-              return Ok(());
-            }
-            _ => {}
-          }
+        if !no_confirm && !self.confirm("Continue?", true) {
+          log!(logger, "Aborting...");
+          return Ok(());
         }
 
         for server_actions in actions {
@@ -557,7 +537,8 @@ where
         let download_directory = match download_directory {
           Some(download_directory) => download_directory,
           None => {
-            let home_dir = self.get_home_directory()
+            let home_dir = self
+              .get_home_directory()
               .map_err(|e| format!("Missing download-directory: {e}"))?;
             home_dir.join("Downloads")
           }
@@ -588,14 +569,8 @@ where
               download_directory.to_string_lossy()
             );
 
-            if !args.quiet {
-              match input!("{duplication_notification}. Do you want to replace it? [N|y] ")
-                .to_lowercase()
-                .as_str()
-              {
-                "y" | "yes" => break 'duplicate_check,
-                _ => {}
-              }
+            if !args.quiet && self.confirm(format!("{duplication_notification}. Do you want to replace it?"), false) {
+              break 'duplicate_check;
             }
 
             return Err(format!(
@@ -677,8 +652,8 @@ where
     Ok(())
   }
 
-  fn start_ssh_agent(&self, logger: &Logger) -> Result<(), String> {
-    let env = &self.environment;
+  fn start_ssh_agent(&mut self, logger: &Logger) -> Result<(), String> {
+    let env = &mut self.environment;
 
     //start the ssh agent
     let agent_output = ShellCmd::new("ssh-agent")
@@ -713,7 +688,34 @@ where
   }
 
   fn get_home_directory(&self) -> Result<PathBuf, String> {
-    self.environment.get_home_directory().ok_or("Failed to find your home directory".to_string())
+    self
+      .environment
+      .get_home_directory()
+      .ok_or("Failed to find your home directory".to_string())
+  }
+
+  fn confirm<S>(&mut self, prompt: S, default_value: bool) -> bool
+  where
+    S: ToString,
+  {
+    loop {
+      print!(
+        "{}[{}]",
+        prompt.to_string(),
+        if default_value { "Y|n" } else { "y|N" }
+      );
+      io::stdout().flush().expect("failed to flush stdout");
+      let line = self
+        .environment
+        .read_line()
+        .expect("Failed to read console input");
+      match line.to_lowercase().as_str() {
+        "" => return default_value,
+        "y" | "yes" => return true,
+        "n" | "no" => return false,
+        _ => println!("Invalid input, please choose one of the provided options"),
+      }
+    }
   }
 }
 
@@ -736,12 +738,22 @@ fn osstring_from_ssh_output(output: Vec<u8>) -> OsString {
   }
 }
 
-fn parse_server_configuration<F>(config_str: &str, get_home_directory: F) -> Result<Vec<Server>, String> where F: Fn() -> Result<PathBuf, String> {
+fn parse_server_configuration<F>(
+  config_str: &str,
+  get_home_directory: F,
+) -> Result<Vec<Server>, String>
+where
+  F: Fn() -> Result<PathBuf, String>,
+{
   config_str
     .split(',')
     .map(|server_entry| {
-      Server::from_str(server_entry, RelativeLocalPathAnker::Home, &get_home_directory)
-        .map_err(|e| format!("Invalid server entry '{server_entry}': {e}"))
+      Server::from_str(
+        server_entry,
+        RelativeLocalPathAnker::Home,
+        &get_home_directory,
+      )
+      .map_err(|e| format!("Invalid server entry '{server_entry}': {e}"))
     })
     .collect()
 }
@@ -755,52 +767,8 @@ mod test {
 
   #[test]
   fn test_parse_server_configuration() {
-    use std::env;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    // Create an isolated temporary HOME directory to avoid touching the real home.
-    // Ensure the environment is restored even if the test fails by using a guard.
-    struct EnvVarGuard {
-      key: &'static str,
-      prev: Option<std::ffi::OsString>,
-    }
-    impl EnvVarGuard {
-      fn set_path(key: &'static str, value: &std::path::Path) -> Self {
-        let prev = env::var_os(key);
-        env::set_var(key, value);
-        Self { key, prev }
-      }
-    }
-    impl Drop for EnvVarGuard {
-      fn drop(&mut self) {
-        match &self.prev {
-          Some(v) => env::set_var(self.key, v),
-          None => env::remove_var(self.key),
-        }
-      }
-    }
-
-    // Build a unique temp directory under the OS temp dir
-    let unique = format!(
-      "multi_ssh_test_home_{}_{}",
-      std::process::id(),
-      SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
-    );
-    let temp_home = env::temp_dir().join(unique);
-    fs::create_dir_all(&temp_home).expect("create temp HOME");
-
-    // Override HOME (and USERPROFILE for Windows) for the duration of the test
-    let _home_guard = EnvVarGuard::set_path("HOME", &temp_home);
-    let _userprofile_guard = EnvVarGuard::set_path("USERPROFILE", &temp_home);
-
-    // Prepare the local dir inside the temp HOME
-    let local_dir = temp_home.join("fizz/buzz");
-    fs::create_dir_all(&local_dir).expect("mkdir -p temp local dir");
-    let canonical_local_dir =
-      fs::canonicalize(&local_dir).expect("canonicalize temp local dir");
-
-    let servers =
-      parse_server_configuration("foo:bar,.:fizz/buzz", || Ok(PathBuf::from("/test"))).expect("valid server configuration");
+    let servers = parse_server_configuration("foo:bar,.:fizz/buzz", || Ok(PathBuf::from("/test")))
+      .expect("valid server configuration");
     assert_eq!(
       vec![
         Server {
