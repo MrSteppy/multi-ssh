@@ -1,4 +1,4 @@
-use crate::get_home_directory;
+use crate::environment::{Environment, Prod};
 use std::cell::LazyCell;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
@@ -72,9 +72,13 @@ impl FromStr for ServerReference {
   type Err = ServerReferenceParseError;
 
   fn from_str(s: &str) -> Result<Self, Self::Err> {
-    Server::from_str(s, RelativeLocalPathAnker::CurrentDirectory)
-      .map(Self::Resolved)
-      .or_else(|_| Ok(Self::Identifier(s.to_string())))
+    Server::from_str(s, RelativeLocalPathAnker::CurrentDirectory, || {
+      Prod::default()
+        .get_home_directory()
+        .ok_or("missing home directory".to_string())
+    })
+    .map(Self::Resolved)
+    .or_else(|_| Ok(Self::Identifier(s.to_string())))
   }
 }
 
@@ -126,10 +130,14 @@ impl Server {
     }
   }
 
-  pub fn from_str(
+  pub fn from_str<F>(
     s: &str,
     relative_local_path_anker: RelativeLocalPathAnker,
-  ) -> Result<Self, ServerParseError> {
+    get_home_directory: F,
+  ) -> Result<Self, ServerParseError>
+  where
+    F: Fn() -> Result<PathBuf, String>,
+  {
     s.split_once(':')
       .ok_or(ServerParseError::MissingServerDirectory)
       .and_then(|(identifier, server_directory)| {

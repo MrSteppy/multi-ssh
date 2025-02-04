@@ -1,13 +1,16 @@
 mod action;
 mod command;
+mod environment;
 mod file;
 mod logger;
-mod os_string_builder;
 mod os_str_extension;
+mod os_string_builder;
 mod server;
+mod shell_interface;
 
 use crate::action::{Action, FileAction, ServerActions};
-use crate::command::{CommandSpecificError, ExecutionError, LogRunnable};
+use crate::command::LogRunnable;
+use crate::environment::{Environment, Prod};
 use crate::file::{FileMatcher, FileNameInfo};
 use crate::logger::{LogLevel, Logger};
 use crate::os_str_extension::OsStrExtension;
@@ -41,11 +44,12 @@ type ShellCmd = std::process::Command;
 /// Use `MSSH_SERVERS="crea:home/crea,sky:sky,lobby:,city:city2"` to configure servers.
 #[derive(Parser, Debug)]
 #[command(version, about, long_about)]
-struct Args {
+pub struct Args {
   /// The action to perform
   #[command(subcommand)]
   command: Command,
   /// The ssh names and optionally home directories of the servers to perform the action on
+  //TODO from_str always uses Prod environment -> handwrite that section
   #[arg(num_args = 0.., value_parser = ServerReference::from_str)]
   servers: Vec<ServerReference>,
   /// How verbose logging output should be
@@ -137,6 +141,8 @@ enum OldVersionPolicy {
   Delete,
 }
 
+//TODO IO would also need to be handled by the environment
+
 #[macro_export]
 macro_rules! input {
   ($prompt: tt) => {{
@@ -153,481 +159,569 @@ macro_rules! input {
   };
 }
 
-fn main() -> Result<(), String> {
-  let args = Args::parse();
+#[derive(Debug, Default)]
+pub struct Application<E> {
+  pub environment: E,
+}
 
-  let logger = Logger {
-    //all the below options are conflicting with each other so an if else is fine
-    level: if args.quiet {
-      LogLevel::Error
-    } else if args.info {
-      LogLevel::Debug
-    } else {
-      args.log_level
-    },
-  };
+impl<E> Application<E>
+where
+  E: Environment,
+{
+  pub fn run(&self) -> Result<(), String> {
+    let args = Args::try_parse_from(self.environment.args_os()).map_err(|e| e.to_string())?;
+    self.run_with_args(args)
+  }
 
-  let mut configured_servers = LazyCell::new(parse_server_configuration_from_env);
-  let servers = args
-    .servers
-    .iter()
-    .map(|server_reference| {
-      let server_identifier = server_reference.get_identifier();
-      server_reference
-        .clone()
-        .try_resolve_lazy(&mut configured_servers)
-        .map_err(|msg| format!("Can't resolve server directory for '{server_identifier}': {msg}"))
-        .and_then(|opt_server| {
-          opt_server.ok_or(format!(
-            "no server directory has been configured for server '{server_identifier}'"
-          ))
-        })
-    })
-    .collect::<Result<Vec<_>, _>>()?;
+  pub fn run_with_args(&self, args: Args) -> Result<(), String> {
+    let logger = Logger {
+      //all the below options are conflicting with each other so an if else is fine
+      level: if args.quiet {
+        LogLevel::Error
+      } else if args.info {
+        LogLevel::Debug
+      } else {
+        args.log_level
+      },
+    };
 
-  match args.command {
-    Command::Upload {
-      mut files,
-      file_server,
-      old_version_policy,
-      mut upload_directory,
-      no_confirm,
-      file_name,
-      pure,
-      exclude,
-    } => {
-      require_non_empty_servers(&servers)?;
-      require_non_empty(&files, "files to upload")?;
-      start_ssh_agent(&logger)?;
-
-      //resolve file server
-      let file_server = match file_server {
-        Some(server_reference) => {
-          let file_server_identifier = server_reference.get_identifier().to_string();
-          let server = server_reference.try_resolve_lazy(&mut configured_servers)
-            .map_err(|e| format!("Can't resolve server directory for file-server '{file_server_identifier}': {e}"))?
-            .ok_or_else(|| format!("no server directory has been configured for file-server '{file_server_identifier}'"))?;
-          Some(server)
-        }
-        None => None,
-      };
-
-      //make sure files exist
-      match &file_server {
-        Some(file_server) => match &file_server.address {
-          ServerAddress::Ssh { ssh_address } => {
-            //canonicalize remote files -> also makes sure they exist
-            files = files
-              .iter()
-              .map(|file| {
-                let output = ShellCmd::new("ssh")
-                  .arg(ssh_address)
-                  .arg(osf!("realpath -e ") + file_server.server_directory_path.join(file))
-                  .collect_full_output()
-                  .map_err(|e| format!("Failed to canonicalize files: {e}"))?;
-
-                if !output.status.success() {
-                  Err(format!(
-                    "Path doesn't match any files on file-server: {}",
-                    file.to_string_lossy()
-                  ))?;
-                }
-
-                let denoted_files = osstring_from_ssh_output(output.stdout)
-                  .split(b'\n') //split at line breaks
-                  .into_iter()
-                  .filter(|bytes| !bytes.is_empty()) //needed since realpath sometimes gives us empty lines
-                  .map(PathBuf::from)
-                  .collect::<Vec<_>>();
-
-                Ok(denoted_files)
-              })
-              .collect::<Result<Vec<_>, String>>()?
-              .into_iter()
-              .flatten()
-              .collect();
-          }
-          ServerAddress::Localhost => files
-            .iter()
-            .map(|file| file_server.server_directory_path.join(file))
-            .try_for_each(check_local_file_exists)?,
-        },
-        None => files.iter().try_for_each(check_local_file_exists)?,
-      }
-
-      let file_details = files
-        .into_iter()
-        .map(|file| {
-          FileNameInfo::try_from(file.clone())
-            .map(|info| (file.clone(), info))
-            .map_err(|e| format!("Bad file '{}': {e}", file.to_string_lossy()))
-        })
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .filter(|(_, info)| {
-          !exclude
-            .iter()
-            .any(|exclude| info.to_full_file_name().starts_with(exclude))
-        })
-        .collect::<Vec<_>>();
-
-      log!(logger, debug, "Files to upload: ");
-      for (file, _) in &file_details {
-        log!(logger, debug, "- {}", file.to_string_lossy());
-      }
-
-      //create overview of what has to be done on each server
-      let actions = servers
-        .iter()
-        .map(|server| {
-          //on local server canonicalize upload_directory
-          if let ServerAddress::Localhost = &server.address {
-            //create upload directory if it doesn't exist
-            fs::create_dir_all(&upload_directory)
-              .map_err(|e| format!("Failed to create upload-directory: {e}"))?;
-
-            upload_directory = fs::canonicalize(&upload_directory)
-              .map_err(|e| format!("failed to resolve upload-directory: {e}"))?;
-          }
-          let working_directory = server.server_directory_path.join(&upload_directory);
-          Ok(ServerActions {
-            server,
-            actions: {
-              let present_file_names: Vec<OsString> = match &server.address {
-                ServerAddress::Ssh { ssh_address } => osstring_from_ssh_output(
-                  ShellCmd::new("ssh")
-                    .arg(ssh_address)
-                    .arg(osf!("ls ") + &working_directory)
-                    .collect_output()
-                    .map_err(|e| {
-                      format!(
-                        "Failed to query present files on server {}: {e}",
-                        server.get_name()
-                      )
-                    })?
-                    .stdout,
-                )
-                .split(b'\n')
-                .into_iter()
-                .map(OsString::from)
-                .collect(),
-                ServerAddress::Localhost => fs::read_dir(&working_directory)
-                  .map_err(|e| format!("Failed to get files in working directory: {e}"))?
-                  .map(|entry| entry.map_err(|e| format!("Failed to access directory entry: {e}")))
-                  .collect::<Result<Vec<_>, _>>()?
-                  .into_iter()
-                  .filter_map(|entry| {
-                    if entry.path().is_file() {
-                      Some(entry.file_name())
-                    } else {
-                      None
-                    }
-                  })
-                  .collect(),
-              };
-
-              file_details
-                .iter()
-                .flat_map(|(file, file_name_info)| {
-                  let mut file_matcher = FileMatcher::from(
-                    file_name
-                      .as_ref()
-                      .map(OsString::from)
-                      .unwrap_or(file_name_info.name.to_os_string()),
-                  );
-                  if let Some(extension) = file_name_info.extension.as_ref() {
-                    file_matcher = file_matcher.and_extension(extension);
-                  }
-
-                  let file_name = file_name_info.to_full_file_name();
-
-                  let add_action = FileAction::new(file, Action::Add).expect("path points to file");
-
-                  if pure && present_file_names.iter().any(|file| *file == file_name) {
-                    log!(
-                      logger,
-                      debug,
-                      "file is already present on {}: {}",
-                      server.get_name(),
-                      file_name.to_string_lossy()
-                    );
-                    return vec![]; //ignore that file, since it is already present
-                  }
-
-                  match old_version_policy {
-                    OldVersionPolicy::Ignore => {
-                      if !present_file_names.iter().any(|file| *file == file_name) {
-                        vec![add_action] //file doesn't exist yet
-                      } else {
-                        vec![FileAction::new(file, Action::Replace)
-                          .expect("path points to file")]
-                      }
-                    }
-                    OldVersionPolicy::Archive => present_file_names
-                      .iter()
-                      .filter(|file| file_matcher.matches(file))
-                      .map(|file| {
-                        FileAction::new(
-                          file,
-                          Action::rename(
-                            osf!(file)
-                              + file
-                                .to_string_lossy()
-                                .chars()
-                                .last()
-                                .unwrap_or('1')
-                                .to_string(),
-                          ),
-                        )
-                        .expect("path points to file")
-                      })
-                      .chain(once(add_action))
-                      .collect(),
-                    OldVersionPolicy::Delete => {
-                      let mut actions = present_file_names
-                        .iter()
-                        .filter(|file| file_matcher.matches(file))
-                        .map(|present_file| {
-                          //special case -> file has the same name as current file, then we just need to replace it
-                          if *present_file == file_name {
-                            FileAction::new(file, Action::Replace).expect("path points to file")
-                          } else {
-                            FileAction::new(present_file, Action::Delete).expect("path points to file")
-                          }
-                        })
-                        .collect::<Vec<_>>();
-                      if !actions.iter().any(|action| action.kind == Action::Replace) {
-                        actions.push(add_action);
-                      }
-                      actions
-                    }
-                  }
-                })
-                .collect()
-            },
-            working_directory,
+    let mut configured_servers = LazyCell::new(|| self.parse_server_configuration_from_env());
+    let servers = args
+      .servers
+      .iter()
+      .map(|server_reference| {
+        let server_identifier = server_reference.get_identifier();
+        server_reference
+          .clone()
+          .try_resolve_lazy(&mut configured_servers)
+          .map_err(|msg| format!("Can't resolve server directory for '{server_identifier}': {msg}"))
+          .and_then(|opt_server| {
+            opt_server.ok_or(format!(
+              "no server directory has been configured for server '{server_identifier}'"
+            ))
           })
-        })
-        .collect::<Result<Vec<_>, String>>()?
-        .into_iter()
-        .filter(|server_actions| !server_actions.actions.is_empty())
-        .collect::<Vec<_>>();
+      })
+      .collect::<Result<Vec<_>, _>>()?;
 
-      if actions.is_empty() {
-        log!(logger, "Nothing to be done, everything is up to date");
-        return Ok(());
-      }
+    match args.command {
+      Command::Upload {
+        mut files,
+        file_server,
+        old_version_policy,
+        mut upload_directory,
+        no_confirm,
+        file_name,
+        pure,
+        exclude,
+      } => {
+        Self::require_non_empty_servers(&servers)?;
+        Self::require_non_empty(&files, "files to upload")?;
+        self.start_ssh_agent(&logger)?;
 
-      log!(logger, "The following actions will be performed: ");
-      for server_actions in &actions {
-        log!(logger, "{server_actions}");
-        log!(logger, debug, "Detailed file actions: ");
-        for file_action in &server_actions.actions {
-          log!(logger, debug, "{file_action:?}");
-        }
-      }
-
-      if !no_confirm {
-        match input!("Continue? [Y|n] ").to_lowercase().as_str() {
-          "n" | "no" => {
-            log!(logger, "Aborting...");
-            return Ok(());
+        //resolve file server
+        let file_server = match file_server {
+          Some(server_reference) => {
+            let file_server_identifier = server_reference.get_identifier().to_string();
+            let server = server_reference.try_resolve_lazy(&mut configured_servers)
+              .map_err(|e| format!("Can't resolve server directory for file-server '{file_server_identifier}': {e}"))?
+              .ok_or_else(|| format!("no server directory has been configured for file-server '{file_server_identifier}'"))?;
+            Some(server)
           }
-          _ => {}
-        }
-      }
+          None => None,
+        };
 
-      for server_actions in actions {
-        let server = server_actions.server;
-        log!(logger, "Performing actions on {}...", server.get_name());
-        for file_action in server_actions.actions {
-          match file_action.kind {
-            Action::Add | Action::Replace => {
-              let scp_source = match &file_server {
-                Some(file_server) => {
-                  osf!(match &file_server.address {
-                    ServerAddress::Ssh { ssh_address } => format!("{ssh_address}:"),
-                    ServerAddress::Localhost => "".to_string(),
-                  }) + file_server.server_directory_path.join(&file_action.file)
-                }
-                None => osf!(&file_action.file),
-              };
-              let scp_target = osf!(match &server.address {
-                ServerAddress::Ssh { ssh_address } => format!("{ssh_address}:"),
-                ServerAddress::Localhost => "".to_string(),
-              }) + &server_actions.working_directory;
-              ShellCmd::new("scp")
-                .arg(scp_source)
-                .arg(scp_target)
-                .run(&logger)
-                .map_err(|e| format!("upload failure: {e}"))?;
+        //make sure files exist
+        match &file_server {
+          Some(file_server) => match &file_server.address {
+            ServerAddress::Ssh { ssh_address } => {
+              //canonicalize remote files -> also makes sure they exist
+              files = files
+                .iter()
+                .map(|file| {
+                  let output = ShellCmd::new("ssh")
+                    .arg(ssh_address)
+                    .arg(osf!("realpath -e ") + file_server.server_directory_path.join(file))
+                    .collect_full_output()
+                    .map_err(|e| format!("Failed to canonicalize files: {e}"))?;
+
+                  if !output.status.success() {
+                    Err(format!(
+                      "Path doesn't match any files on file-server: {}",
+                      file.to_string_lossy()
+                    ))?;
+                  }
+
+                  let denoted_files = osstring_from_ssh_output(output.stdout)
+                    .split(b'\n') //split at line breaks
+                    .into_iter()
+                    .filter(|bytes| !bytes.is_empty()) //needed since realpath sometimes gives us empty lines
+                    .map(PathBuf::from)
+                    .collect::<Vec<_>>();
+
+                  Ok(denoted_files)
+                })
+                .collect::<Result<Vec<_>, String>>()?
+                .into_iter()
+                .flatten()
+                .collect();
             }
-            Action::Delete => match &server.address {
-              ServerAddress::Ssh { ssh_address } => {
-                ShellCmd::new("ssh")
-                  .arg(ssh_address)
-                  .arg(osf!("rm ") + server_actions.working_directory.join(&file_action.file))
-                  .run(&logger)
-                  .map_err(|e| format!("failed to delete old version: {e}"))?;
-              }
-              ServerAddress::Localhost => {
-                fs::remove_file(server_actions.working_directory.join(&file_action.file))
-                  .map_err(|e| format!("failed to delete old version: {e}"))?;
-              }
-            },
-            Action::Rename { new_name } => match &server.address {
-              ServerAddress::Ssh { ssh_address } => {
-                ShellCmd::new("ssh")
-                  .arg(ssh_address)
-                  .arg(
-                    osf!("mv ")
-                      + server_actions.working_directory.join(&file_action.file)
-                      + " "
-                      + server_actions.working_directory.join(&new_name),
-                  )
-                  .run(&logger)
-                  .map_err(|e| format!("failed to rename: {e}"))?;
-              }
-              ServerAddress::Localhost => {
-                let dir = &server_actions.working_directory;
-                fs::rename(dir.join(&file_action.file), dir.join(&new_name))
-                  .map_err(|e| format!("failed to rename: {e}"))?;
-              }
-            },
-          }
+            ServerAddress::Localhost => files
+              .iter()
+              .map(|file| file_server.server_directory_path.join(file))
+              .try_for_each(Self::check_local_file_exists)?,
+          },
+          None => files.iter().try_for_each(Self::check_local_file_exists)?,
         }
-      }
 
-      log!(logger, "Done!");
-    }
-    Command::Command { command } => {
-      start_ssh_agent(&logger)?;
-      require_non_empty_servers(&servers)?;
-      for server in servers {
-        log!(logger, "Running command on '{}'...", server.get_name());
-        match &server.address {
-          ServerAddress::Ssh { ssh_address } => {
-            ShellCmd::new("ssh")
-              .arg(ssh_address)
-              .arg(osf!("cd ") + server.server_directory_path + "; " + &command)
-              .run(&logger)
-              .map_err(|e| format!("{e}"))?;
-          }
-          ServerAddress::Localhost => {
-            let mut command_args =
-              shell_words::split(&command).map_err(|e| format!("failed to parse command: {e}"))?;
-            ShellCmd::new(command_args.remove(0))
-              .args(&command_args)
-              .current_dir(&server.server_directory_path)
-              .run(&logger)
-              .map_err(|e| format!("{e}"))?;
-          }
-        }
-      }
-      log!(logger, "Done!");
-    }
-    Command::Editor {
-      file,
-      editor,
-      download_directory,
-      override_existing,
-    } => {
-      //determine download directory
-      let download_directory = match download_directory {
-        Some(download_directory) => download_directory,
-        None => {
-          let home_dir =
-            get_home_directory().map_err(|e| format!("Can't determine download directory: {e}"))?;
-          home_dir.join("Downloads")
-        }
-      };
-
-      //get editor
-      let editor = editor.ok_or(()).or_else(|_| env::var(EDITOR_ENV_VAR).map_err(|e| format!("You have not specified an editor. Please do so using the --editor flag or the {EDITOR_ENV_VAR} environment variable: {e}")))?;
-
-      fs::create_dir_all(&download_directory)
-        .map_err(|e| format!("failed to create working directory: {e}"))?;
-
-      //make sure file doesn't exist in working directory yet, or it will be overridden
-      let file_name = file
-        .file_name()
-        .ok_or("can only edit files, not directories")?;
-      'duplicate_check: {
-        if !override_existing
-          && fs::read_dir(&download_directory)
-            .map_err(|e| format!("failed to open working directory: {e}"))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("error while querying working directory contents: {e}"))?
-            .iter()
-            .any(|entry| entry.file_name() == file_name)
-        {
-          let duplication_notification = format!(
-            "A file with the name {} already exists in {}",
-            file_name.to_string_lossy(),
-            download_directory.to_string_lossy()
-          );
-
-          if !args.quiet {
-            match input!("{duplication_notification}. Do you want to replace it? [N|y] ")
-              .to_lowercase()
-              .as_str()
-            {
-              "y" | "yes" => break 'duplicate_check,
-              _ => {}
-            }
-          }
-
-          return Err(format!(
-            "{duplication_notification}. You can override it with --override or -f"
-          ));
-        }
-      }
-
-      require_non_empty_servers(&servers)?;
-      start_ssh_agent(&logger)?;
-
-      for server in servers {
-        log!(logger, "Getting file from {}...", server.get_name());
-        let file_source = osf!(match &server.address {
-          ServerAddress::Ssh { ssh_address } => format!("{ssh_address}:"),
-          ServerAddress::Localhost => "".to_string(),
-        }) + server.server_directory_path.join(&file);
-        ShellCmd::new("scp")
-          .arg(&file_source)
-          .arg(&download_directory)
-          .run(&logger)
-          .map_err(|e| format!("download failure: {e}"))?;
-
-        //open file in editor
-        let mut editor_command_args = shell_words::split(&editor)
-          .map_err(|e| format!("failed to parse editor command: {e}"))?
+        let file_details = files
           .into_iter()
-          .map(|part| {
-            part.replace_with_os_str(FILE_PLACEHOLDER, download_directory.join(file_name))
+          .map(|file| {
+            FileNameInfo::try_from(file.clone())
+              .map(|info| (file.clone(), info))
+              .map_err(|e| format!("Bad file '{}': {e}", file.to_string_lossy()))
+          })
+          .collect::<Result<Vec<_>, _>>()?
+          .into_iter()
+          .filter(|(_, info)| {
+            !exclude
+              .iter()
+              .any(|exclude| info.to_full_file_name().starts_with(exclude))
           })
           .collect::<Vec<_>>();
 
-        let command = editor_command_args.remove(0);
-        ShellCmd::new(command)
-          .args(editor_command_args)
-          .run(&logger)
-          .map_err(|e| format!("failed to open file in editor: {e}"))?;
+        log!(logger, debug, "Files to upload: ");
+        for (file, _) in &file_details {
+          log!(logger, debug, "- {}", file.to_string_lossy());
+        }
 
-        //upload file again
-        ShellCmd::new("scp")
-          .arg(download_directory.join(file_name))
-          .arg(&file_source)
-          .run(&logger)
-          .map_err(|e| format!("failed to re-upload file: {e}"))?;
+        //create overview of what has to be done on each server
+        let actions = servers
+          .iter()
+          .map(|server| {
+            //on local server canonicalize upload_directory
+            if let ServerAddress::Localhost = &server.address {
+              //create upload directory if it doesn't exist
+              fs::create_dir_all(&upload_directory)
+                .map_err(|e| format!("Failed to create upload-directory: {e}"))?;
+
+              upload_directory = fs::canonicalize(&upload_directory)
+                .map_err(|e| format!("failed to resolve upload-directory: {e}"))?;
+            }
+            let working_directory = server.server_directory_path.join(&upload_directory);
+            Ok(ServerActions {
+              server,
+              actions: {
+                let present_file_names: Vec<OsString> = match &server.address {
+                  ServerAddress::Ssh { ssh_address } => osstring_from_ssh_output(
+                    ShellCmd::new("ssh")
+                      .arg(ssh_address)
+                      .arg(osf!("ls ") + &working_directory)
+                      .collect_output()
+                      .map_err(|e| {
+                        format!(
+                          "Failed to query present files on server {}: {e}",
+                          server.get_name()
+                        )
+                      })?
+                      .stdout,
+                  )
+                  .split(b'\n')
+                  .into_iter()
+                  .map(OsString::from)
+                  .collect(),
+                  ServerAddress::Localhost => fs::read_dir(&working_directory)
+                    .map_err(|e| format!("Failed to get files in working directory: {e}"))?
+                    .map(|entry| {
+                      entry.map_err(|e| format!("Failed to access directory entry: {e}"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter()
+                    .filter_map(|entry| {
+                      if entry.path().is_file() {
+                        Some(entry.file_name())
+                      } else {
+                        None
+                      }
+                    })
+                    .collect(),
+                };
+
+                file_details
+                  .iter()
+                  .flat_map(|(file, file_name_info)| {
+                    let mut file_matcher = FileMatcher::from(
+                      file_name
+                        .as_ref()
+                        .map(OsString::from)
+                        .unwrap_or(file_name_info.name.to_os_string()),
+                    );
+                    if let Some(extension) = file_name_info.extension.as_ref() {
+                      file_matcher = file_matcher.and_extension(extension);
+                    }
+
+                    let file_name = file_name_info.to_full_file_name();
+
+                    let add_action =
+                      FileAction::new(file, Action::Add).expect("path points to file");
+
+                    if pure && present_file_names.iter().any(|file| *file == file_name) {
+                      log!(
+                        logger,
+                        debug,
+                        "file is already present on {}: {}",
+                        server.get_name(),
+                        file_name.to_string_lossy()
+                      );
+                      return vec![]; //ignore that file, since it is already present
+                    }
+
+                    match old_version_policy {
+                      OldVersionPolicy::Ignore => {
+                        if !present_file_names.iter().any(|file| *file == file_name) {
+                          vec![add_action] //file doesn't exist yet
+                        } else {
+                          vec![FileAction::new(file, Action::Replace).expect("path points to file")]
+                        }
+                      }
+                      OldVersionPolicy::Archive => present_file_names
+                        .iter()
+                        .filter(|file| file_matcher.matches(file))
+                        .map(|file| {
+                          FileAction::new(
+                            file,
+                            Action::rename(
+                              osf!(file)
+                                + file
+                                  .to_string_lossy()
+                                  .chars()
+                                  .last()
+                                  .unwrap_or('1')
+                                  .to_string(),
+                            ),
+                          )
+                          .expect("path points to file")
+                        })
+                        .chain(once(add_action))
+                        .collect(),
+                      OldVersionPolicy::Delete => {
+                        let mut actions = present_file_names
+                          .iter()
+                          .filter(|file| file_matcher.matches(file))
+                          .map(|present_file| {
+                            //special case -> file has the same name as current file, then we just need to replace it
+                            if *present_file == file_name {
+                              FileAction::new(file, Action::Replace).expect("path points to file")
+                            } else {
+                              FileAction::new(present_file, Action::Delete)
+                                .expect("path points to file")
+                            }
+                          })
+                          .collect::<Vec<_>>();
+                        if !actions.iter().any(|action| action.kind == Action::Replace) {
+                          actions.push(add_action);
+                        }
+                        actions
+                      }
+                    }
+                  })
+                  .collect()
+              },
+              working_directory,
+            })
+          })
+          .collect::<Result<Vec<_>, String>>()?
+          .into_iter()
+          .filter(|server_actions| !server_actions.actions.is_empty())
+          .collect::<Vec<_>>();
+
+        if actions.is_empty() {
+          log!(logger, "Nothing to be done, everything is up to date");
+          return Ok(());
+        }
+
+        log!(logger, "The following actions will be performed: ");
+        for server_actions in &actions {
+          log!(logger, "{server_actions}");
+          log!(logger, debug, "Detailed file actions: ");
+          for file_action in &server_actions.actions {
+            log!(logger, debug, "{file_action:?}");
+          }
+        }
+
+        if !no_confirm {
+          match input!("Continue? [Y|n] ").to_lowercase().as_str() {
+            "n" | "no" => {
+              log!(logger, "Aborting...");
+              return Ok(());
+            }
+            _ => {}
+          }
+        }
+
+        for server_actions in actions {
+          let server = server_actions.server;
+          log!(logger, "Performing actions on {}...", server.get_name());
+          for file_action in server_actions.actions {
+            match file_action.kind {
+              Action::Add | Action::Replace => {
+                let scp_source = match &file_server {
+                  Some(file_server) => {
+                    osf!(match &file_server.address {
+                      ServerAddress::Ssh { ssh_address } => format!("{ssh_address}:"),
+                      ServerAddress::Localhost => "".to_string(),
+                    }) + file_server.server_directory_path.join(&file_action.file)
+                  }
+                  None => osf!(&file_action.file),
+                };
+                let scp_target = osf!(match &server.address {
+                  ServerAddress::Ssh { ssh_address } => format!("{ssh_address}:"),
+                  ServerAddress::Localhost => "".to_string(),
+                }) + &server_actions.working_directory;
+                ShellCmd::new("scp")
+                  .arg(scp_source)
+                  .arg(scp_target)
+                  .run(&logger)
+                  .map_err(|e| format!("upload failure: {e}"))?;
+              }
+              Action::Delete => match &server.address {
+                ServerAddress::Ssh { ssh_address } => {
+                  ShellCmd::new("ssh")
+                    .arg(ssh_address)
+                    .arg(osf!("rm ") + server_actions.working_directory.join(&file_action.file))
+                    .run(&logger)
+                    .map_err(|e| format!("failed to delete old version: {e}"))?;
+                }
+                ServerAddress::Localhost => {
+                  fs::remove_file(server_actions.working_directory.join(&file_action.file))
+                    .map_err(|e| format!("failed to delete old version: {e}"))?;
+                }
+              },
+              Action::Rename { new_name } => match &server.address {
+                ServerAddress::Ssh { ssh_address } => {
+                  ShellCmd::new("ssh")
+                    .arg(ssh_address)
+                    .arg(
+                      osf!("mv ")
+                        + server_actions.working_directory.join(&file_action.file)
+                        + " "
+                        + server_actions.working_directory.join(&new_name),
+                    )
+                    .run(&logger)
+                    .map_err(|e| format!("failed to rename: {e}"))?;
+                }
+                ServerAddress::Localhost => {
+                  let dir = &server_actions.working_directory;
+                  fs::rename(dir.join(&file_action.file), dir.join(&new_name))
+                    .map_err(|e| format!("failed to rename: {e}"))?;
+                }
+              },
+            }
+          }
+        }
+
+        log!(logger, "Done!");
       }
+      Command::Command { command } => {
+        self.start_ssh_agent(&logger)?;
+        Self::require_non_empty_servers(&servers)?;
+        for server in servers {
+          log!(logger, "Running command on '{}'...", server.get_name());
+          match &server.address {
+            ServerAddress::Ssh { ssh_address } => {
+              ShellCmd::new("ssh")
+                .arg(ssh_address)
+                .arg(osf!("cd ") + server.server_directory_path + "; " + &command)
+                .run(&logger)
+                .map_err(|e| format!("{e}"))?;
+            }
+            ServerAddress::Localhost => {
+              let mut command_args = shell_words::split(&command)
+                .map_err(|e| format!("failed to parse command: {e}"))?;
+              ShellCmd::new(command_args.remove(0))
+                .args(&command_args)
+                .current_dir(&server.server_directory_path)
+                .run(&logger)
+                .map_err(|e| format!("{e}"))?;
+            }
+          }
+        }
+        log!(logger, "Done!");
+      }
+      Command::Editor {
+        file,
+        editor,
+        download_directory,
+        override_existing,
+      } => {
+        //determine download directory
+        let download_directory = match download_directory {
+          Some(download_directory) => download_directory,
+          None => {
+            let home_dir = self.get_home_directory()
+              .map_err(|e| format!("Missing download-directory: {e}"))?;
+            home_dir.join("Downloads")
+          }
+        };
 
-      log!(logger, "Done!");
+        //get editor
+        let editor = editor.ok_or(()).or_else(|_| env::var(EDITOR_ENV_VAR).map_err(|e| format!("You have not specified an editor. Please do so using the --editor flag or the {EDITOR_ENV_VAR} environment variable: {e}")))?;
+
+        fs::create_dir_all(&download_directory)
+          .map_err(|e| format!("failed to create working directory: {e}"))?;
+
+        //make sure file doesn't exist in working directory yet, or it will be overridden
+        let file_name = file
+          .file_name()
+          .ok_or("can only edit files, not directories")?;
+        'duplicate_check: {
+          if !override_existing
+            && fs::read_dir(&download_directory)
+              .map_err(|e| format!("failed to open working directory: {e}"))?
+              .collect::<Result<Vec<_>, _>>()
+              .map_err(|e| format!("error while querying working directory contents: {e}"))?
+              .iter()
+              .any(|entry| entry.file_name() == file_name)
+          {
+            let duplication_notification = format!(
+              "A file with the name {} already exists in {}",
+              file_name.to_string_lossy(),
+              download_directory.to_string_lossy()
+            );
+
+            if !args.quiet {
+              match input!("{duplication_notification}. Do you want to replace it? [N|y] ")
+                .to_lowercase()
+                .as_str()
+              {
+                "y" | "yes" => break 'duplicate_check,
+                _ => {}
+              }
+            }
+
+            return Err(format!(
+              "{duplication_notification}. You can override it with --override or -f"
+            ));
+          }
+        }
+
+        Self::require_non_empty_servers(&servers)?;
+        self.start_ssh_agent(&logger)?;
+
+        for server in servers {
+          log!(logger, "Getting file from {}...", server.get_name());
+          let file_source = osf!(match &server.address {
+            ServerAddress::Ssh { ssh_address } => format!("{ssh_address}:"),
+            ServerAddress::Localhost => "".to_string(),
+          }) + server.server_directory_path.join(&file);
+          ShellCmd::new("scp")
+            .arg(&file_source)
+            .arg(&download_directory)
+            .run(&logger)
+            .map_err(|e| format!("download failure: {e}"))?;
+
+          //open file in editor
+          let mut editor_command_args = shell_words::split(&editor)
+            .map_err(|e| format!("failed to parse editor command: {e}"))?
+            .into_iter()
+            .map(|part| {
+              part.replace_with_os_str(FILE_PLACEHOLDER, download_directory.join(file_name))
+            })
+            .collect::<Vec<_>>();
+
+          let command = editor_command_args.remove(0);
+          ShellCmd::new(command)
+            .args(editor_command_args)
+            .run(&logger)
+            .map_err(|e| format!("failed to open file in editor: {e}"))?;
+
+          //upload file again
+          ShellCmd::new("scp")
+            .arg(download_directory.join(file_name))
+            .arg(&file_source)
+            .run(&logger)
+            .map_err(|e| format!("failed to re-upload file: {e}"))?;
+        }
+
+        log!(logger, "Done!");
+      }
     }
+
+    Ok(())
   }
 
-  Ok(())
+  fn check_local_file_exists<P>(path: P) -> Result<(), String>
+  where
+    P: AsRef<Path>,
+  {
+    let path = path.as_ref();
+    if !path.is_file() {
+      return Err(format!(
+        "{} does not point to a file",
+        path.to_string_lossy()
+      ));
+    }
+
+    Ok(())
+  }
+
+  fn require_non_empty_servers<T>(servers: &[T]) -> Result<(), String> {
+    Self::require_non_empty(servers, "servers for this operation")
+  }
+
+  fn require_non_empty<T>(slice: &[T], slice_name: &str) -> Result<(), String> {
+    if slice.is_empty() {
+      Err(format!(
+        "You did not provide any {slice_name}. Please see --help"
+      ))?
+    }
+    Ok(())
+  }
+
+  fn start_ssh_agent(&self, logger: &Logger) -> Result<(), String> {
+    let env = &self.environment;
+
+    //start the ssh agent
+    let agent_output = ShellCmd::new("ssh-agent")
+      .arg("-s")
+      .collect_output()
+      .map_err(|e| format!("failed to start ssh agent: {e}"))?;
+    let agent_stdout = String::from_utf8_lossy(&agent_output.stdout);
+    if !agent_output.status.success() {
+      return Err("failed to start ssh agent; maybe try to run ssh-agent manually?".to_string());
+    }
+
+    //set the env vars from the agent
+    static ENV_VAR_REGEX: Lazy<Regex> = lazy_regex!("(.+?)=(.+?);");
+    for capture in ENV_VAR_REGEX.captures_iter(&agent_stdout) {
+      let (_, [env_var, value]) = capture.extract();
+      env.set_var(env_var, value);
+    }
+
+    //add the ssh key
+    ShellCmd::new("ssh-add")
+      .run(logger)
+      .map_err(|e| format!("failed to add ssh-key: {e}"))?;
+    Ok(())
+  }
+
+  fn parse_server_configuration_from_env(&self) -> Result<Vec<Server>, String> {
+    self
+      .environment
+      .var(SERVERS_ENV_VAR)
+      .map_err(|_| format!("Missing environment variable {}", SERVERS_ENV_VAR))
+      .and_then(|value| parse_server_configuration(&value, || self.get_home_directory()))
+  }
+
+  fn get_home_directory(&self) -> Result<PathBuf, String> {
+    self.environment.get_home_directory().ok_or("Failed to find your home directory".to_string())
+  }
 }
 
+fn main() -> Result<(), String> {
+  Application::<Prod>::default().run()
+}
+
+//This will be moved into the shell-interface
 fn osstring_from_ssh_output(output: Vec<u8>) -> OsString {
   #[cfg(unix)]
   {
@@ -642,107 +736,11 @@ fn osstring_from_ssh_output(output: Vec<u8>) -> OsString {
   }
 }
 
-fn check_local_file_exists<P>(path: P) -> Result<(), String>
-where
-  P: AsRef<Path>,
-{
-  let path = path.as_ref();
-  if !path.is_file() {
-    return Err(format!(
-      "{} does not point to a file",
-      path.to_string_lossy()
-    ));
-  }
-
-  Ok(())
-}
-
-#[allow(dead_code)]
-fn check_file_exists_on_server<P, S, D>(
-  path: P,
-  ssh_address: S,
-  server_directory: D,
-) -> Result<(), String>
-where
-  P: AsRef<Path>,
-  S: AsRef<str>,
-  D: AsRef<Path>,
-{
-  let full_path = server_directory.as_ref().join(path);
-  match &ShellCmd::new("ssh")
-    .arg(ssh_address.as_ref())
-    .arg(osf!("test -f ") + &full_path)
-    .collect_output()
-  {
-    Ok(_) => Ok(()), //file exists on file server
-    Err(CommandSpecificError {
-      error: ExecutionError::BadExitStatus(_), //test failed
-      ..
-    }) => Err(format!(
-      "File '{}' doesn't exist on file-server",
-      full_path.to_string_lossy()
-    )),
-    Err(e) => Err(format!(
-      "Failed to check whether file exists on file-server: {e}"
-    )),
-  }
-}
-
-fn get_home_directory() -> Result<PathBuf, String> {
-  homedir::my_home()
-    .map_err(|e| format!("Failed to determine home directory: {e}"))
-    .and_then(|home_dir| home_dir.ok_or("Failed to find home directory".to_string()))
-}
-
-fn require_non_empty_servers<T>(servers: &[T]) -> Result<(), String> {
-  require_non_empty(servers, "servers for this operation")
-}
-
-fn require_non_empty<T>(slice: &[T], slice_name: &str) -> Result<(), String> {
-  if slice.is_empty() {
-    Err(format!(
-      "You did not provide any {slice_name}. Please see --help"
-    ))?
-  }
-  Ok(())
-}
-
-fn start_ssh_agent(logger: &Logger) -> Result<(), String> {
-  //start the ssh agent
-  let agent_output = ShellCmd::new("ssh-agent")
-    .arg("-s")
-    .collect_output()
-    .map_err(|e| format!("failed to start ssh agent: {e}"))?;
-  let agent_stdout = String::from_utf8_lossy(&agent_output.stdout);
-  if !agent_output.status.success() {
-    return Err("failed to start ssh agent; maybe try to run ssh-agent manually?".to_string());
-  }
-
-  //set the env vars from the agent
-  static ENV_VAR_REGEX: Lazy<Regex> = lazy_regex!("(.+?)=(.+?);");
-  for capture in ENV_VAR_REGEX.captures_iter(&agent_stdout) {
-    let (_, [env_var, value]) = capture.extract();
-    env::set_var(env_var, value);
-  }
-
-  //add the ssh key
-  ShellCmd::new("ssh-add")
-    .run(logger)
-    .map_err(|e| format!("failed to add ssh-key: {e}"))?;
-  Ok(())
-}
-
-fn parse_server_configuration_from_env() -> Result<Vec<Server>, String> {
-  env::var(SERVERS_ENV_VAR)
-    .map_err(|_| format!("Missing environment variable {}", SERVERS_ENV_VAR))
-    .and_then(|value| parse_server_configuration(&value))
-}
-
-fn parse_server_configuration(config_str: &str) -> Result<Vec<Server>, String> {
+fn parse_server_configuration<F>(config_str: &str, get_home_directory: F) -> Result<Vec<Server>, String> where F: Fn() -> Result<PathBuf, String> {
   config_str
     .split(',')
     .map(|server_entry| {
-      Server::from_str(server_entry, RelativeLocalPathAnker::Home)
+      Server::from_str(server_entry, RelativeLocalPathAnker::Home, &get_home_directory)
         .map_err(|e| format!("Invalid server entry '{server_entry}': {e}"))
     })
     .collect()
@@ -802,7 +800,7 @@ mod test {
       fs::canonicalize(&local_dir).expect("canonicalize temp local dir");
 
     let servers =
-      parse_server_configuration("foo:bar,.:fizz/buzz").expect("valid server configuration");
+      parse_server_configuration("foo:bar,.:fizz/buzz", || Ok(PathBuf::from("/test"))).expect("valid server configuration");
     assert_eq!(
       vec![
         Server {
@@ -813,7 +811,7 @@ mod test {
         },
         Server {
           address: ServerAddress::Localhost,
-          server_directory_path: canonical_local_dir,
+          server_directory_path: PathBuf::from("/test/fizz/buzz"),
         }
       ],
       servers
