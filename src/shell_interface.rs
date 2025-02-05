@@ -79,7 +79,8 @@ impl Display for ShellCommand {
   }
 }
 
-fn command_to_string(command: &Command) -> String {
+//TODO remove crate visibility once it isn't needed anymore
+pub(crate) fn command_to_string(command: &Command) -> String {
   once(command.get_program().to_string_lossy().to_string())
     .chain(command.get_args().map(|arg| {
       let arg_str = arg.to_string_lossy();
