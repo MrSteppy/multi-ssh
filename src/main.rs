@@ -16,6 +16,7 @@ use crate::logger::{LogLevel, Logger};
 use crate::os_str_extension::OsStrExtension;
 use crate::os_string_builder::ReplaceWithOsStr;
 use crate::server::{RelativeLocalPathAnker, ServerAddress};
+use crate::shell_interface::os_string_from_ssh_output;
 use clap::{Parser, Subcommand, ValueEnum};
 use lazy_regex::{lazy_regex, Lazy, Regex};
 use server::{Server, ServerReference};
@@ -243,7 +244,7 @@ where
                     ))?;
                   }
 
-                  let denoted_files = osstring_from_ssh_output(output.stdout)
+                  let denoted_files = os_string_from_ssh_output(output.stdout)
                     .split(b'\n') //split at line breaks
                     .into_iter()
                     .filter(|bytes| !bytes.is_empty()) //needed since realpath sometimes gives us empty lines
@@ -304,7 +305,7 @@ where
               server,
               actions: {
                 let present_file_names: Vec<OsString> = match &server.address {
-                  ServerAddress::Ssh { ssh_address } => osstring_from_ssh_output(
+                  ServerAddress::Ssh { ssh_address } => os_string_from_ssh_output(
                     ShellCmd::new("ssh")
                       .arg(ssh_address)
                       .arg(osf!("ls ") + &working_directory)
@@ -733,21 +734,6 @@ where
 
 fn main() -> Result<(), String> {
   Application::<Prod>::default().run()
-}
-
-//This will be moved into the shell-interface
-fn osstring_from_ssh_output(output: Vec<u8>) -> OsString {
-  #[cfg(unix)]
-  {
-    use std::os::unix::ffi::OsStringExt;
-    OsString::from_vec(output)
-  }
-
-  #[cfg(windows)]
-  {
-    use std::os::windows::ffi::OsStringExt;
-    OsString::from_wide(output.iter().map(|&b| b as u16).collect())
-  }
 }
 
 fn parse_server_configuration<F>(

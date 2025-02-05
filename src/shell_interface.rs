@@ -3,10 +3,10 @@ use crate::logger::{LogLevel, Logger};
 use std::error::Error;
 use std::ffi::OsString;
 use std::fmt::{Debug, Display, Formatter};
-use std::io;
 use std::iter::once;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output};
+use std::{io, process};
 
 #[derive(Debug)]
 pub struct EnvCommand<'a, E> {
@@ -123,7 +123,27 @@ pub trait ShellInterface {
   }
 }
 
-//TODO implement shell interface for env command
+impl<E> ShellInterface for EnvCommand<'_, E> {
+  fn run(self) -> CommandResult<ExitStatus, StartError> {
+    CommandResult {
+      result: build_command_from_shell_command(&self.command)
+        .status()
+        .map(ExitStatus::from)
+        .map_err(StartError),
+      command: self.command,
+    }
+  }
+
+  fn output(self) -> CommandResult<CommandOutput, StartError> {
+    CommandResult {
+      result: build_command_from_shell_command(&self.command)
+        .output()
+        .map(CommandOutput::from)
+        .map_err(StartError),
+      command: self.command,
+    }
+  }
+}
 
 pub trait MaybeCast<T> {
   fn maybe_cast(&self) -> Option<&T>;
@@ -234,6 +254,31 @@ pub struct CommandOutput {
   pub status: ExitStatus,
 }
 
+impl From<Output> for CommandOutput {
+  fn from(value: Output) -> Self {
+    Self {
+      stdout: os_string_from_ssh_output(value.stdout),
+      stderr: os_string_from_ssh_output(value.stderr),
+      status: value.status.into(),
+    }
+  }
+}
+
+//TODO remove super visibility once it is not needed anymore
+pub(super) fn os_string_from_ssh_output(output: Vec<u8>) -> OsString {
+  #[cfg(unix)]
+  {
+    use std::os::unix::ffi::OsStringExt;
+    OsString::from_vec(output)
+  }
+
+  #[cfg(windows)]
+  {
+    use std::os::windows::ffi::OsStringExt;
+    OsString::from_wide(output.iter().map(|&b| b as u16).collect())
+  }
+}
+
 impl AsRef<ExitStatus> for CommandOutput {
   fn as_ref(&self) -> &ExitStatus {
     &self.status
@@ -245,6 +290,16 @@ pub struct ExitStatus {
   pub success: bool,
   pub string_form: String,
   pub code: Option<i32>,
+}
+
+impl From<process::ExitStatus> for ExitStatus {
+  fn from(value: process::ExitStatus) -> Self {
+    Self {
+      success: value.success(),
+      string_form: value.to_string(),
+      code: value.code(),
+    }
+  }
 }
 
 impl AsRef<ExitStatus> for ExitStatus {
@@ -282,6 +337,12 @@ impl<E> Error for CommandError<E> where E: Error {}
 
 #[derive(Debug)]
 pub struct StartError(io::Error);
+
+impl From<io::Error> for StartError {
+  fn from(value: io::Error) -> Self {
+    StartError(value)
+  }
+}
 
 impl Display for StartError {
   fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
