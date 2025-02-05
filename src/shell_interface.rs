@@ -1,16 +1,20 @@
 use crate::logger::{LogLevel, Logger};
+use crate::server::{Server, ServerAddress};
 use crate::{log, osf};
 use std::error::Error;
 use std::ffi::OsString;
 use std::fmt::{Debug, Display, Formatter};
 use std::iter::once;
-use std::path::PathBuf;
+use std::marker::PhantomData;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::{io, process};
 
 #[derive(Debug)]
 pub struct EnvCommand<'a, E> {
   command: ShellCommand,
+  phantom_data: PhantomData<&'a E>,
+  #[cfg(test)]
   environment: &'a mut E,
 }
 
@@ -34,10 +38,12 @@ pub enum ShellCommand {
 }
 
 impl ShellCommand {
-  pub fn in_env<E>(self, environment: &mut E) -> EnvCommand<E> {
+  pub fn in_env<E>(self, _environment: &mut E) -> EnvCommand<E> {
     EnvCommand {
       command: self,
-      environment,
+      phantom_data: Default::default(),
+      #[cfg(test)]
+      environment: _environment,
     }
   }
 }
@@ -67,6 +73,30 @@ pub enum ServerCommand {
 pub struct ScpParam {
   pub server: Option<String>,
   pub path: PathBuf,
+}
+
+impl<P> From<(&Server, P)> for ScpParam
+where
+  P: AsRef<Path>,
+{
+  fn from((server, path): (&Server, P)) -> Self {
+    Self {
+      server: match &server.address {
+        ServerAddress::Ssh { ssh_address } => Some(ssh_address.into()),
+        ServerAddress::Localhost => None,
+      },
+      path: PathBuf::from(path.as_ref()),
+    }
+  }
+}
+
+impl From<&Path> for ScpParam {
+  fn from(value: &Path) -> Self {
+    Self {
+      server: None,
+      path: PathBuf::from(value),
+    }
+  }
 }
 
 impl From<&ScpParam> for OsString {
@@ -327,8 +357,7 @@ impl From<Output> for CommandOutput {
   }
 }
 
-//TODO remove super visibility once it is not needed anymore
-pub(super) fn os_string_from_ssh_output(output: Vec<u8>) -> OsString {
+pub fn os_string_from_ssh_output(output: Vec<u8>) -> OsString {
   #[cfg(unix)]
   {
     use std::os::unix::ffi::OsStringExt;
@@ -352,6 +381,7 @@ impl AsRef<ExitStatus> for CommandOutput {
 pub struct ExitStatus {
   pub success: bool,
   pub string_form: String,
+  #[allow(dead_code)]
   pub code: Option<i32>,
 }
 
@@ -381,6 +411,15 @@ impl Display for ExitStatus {
 pub struct CommandError<E> {
   pub command: ShellCommand,
   pub error: E,
+}
+
+impl<E> From<CommandError<E>> for String
+where
+  E: Display,
+{
+  fn from(value: CommandError<E>) -> Self {
+    value.to_string()
+  }
 }
 
 impl<E> Display for CommandError<E>

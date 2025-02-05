@@ -1,3 +1,5 @@
+#[deprecated]
+
 use crate::log;
 use crate::logger::{LogLevel, Logger};
 use crate::shell_interface::command_to_string;
