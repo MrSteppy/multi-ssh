@@ -1,5 +1,4 @@
 mod action;
-mod command;
 mod environment;
 mod file;
 mod logger;
