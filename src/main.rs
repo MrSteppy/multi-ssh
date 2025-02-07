@@ -6,6 +6,8 @@ mod os_str_extension;
 mod os_string_builder;
 mod server;
 mod shell_interface;
+#[cfg(test)]
+mod integration_test;
 
 use crate::action::{Action, FileAction, ServerActions};
 use crate::environment::{Environment, Prod};
@@ -143,7 +145,7 @@ pub struct Application<E> {
 
 impl<E> Application<E>
 where
-  E: Environment,
+  E: Environment + ShellInterface,
 {
   pub fn run(&mut self) -> Result<(), String> {
     let args = Args::try_parse_from(self.environment.args_os()).map_err(|e| e.to_string())?;

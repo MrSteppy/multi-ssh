@@ -1,3 +1,7 @@
+use crate::shell_interface::{
+  build_command_from_shell_command, CommandOutput, CommandResult, ExitStatus, ShellCommand,
+  ShellInterface, StartError,
+};
 use std::env::VarError;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
@@ -32,9 +36,9 @@ impl Environment for Prod {
   }
 
   fn set_var<K, V>(&mut self, key: K, value: V)
-    where
-      K: AsRef<OsStr>,
-      V: AsRef<OsStr>
+  where
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
   {
     env::set_var(key, value);
   }
@@ -47,5 +51,30 @@ impl Environment for Prod {
     let mut buffer = String::new();
     io::stdin().read_line(&mut buffer)?;
     Ok(buffer.trim().to_string())
+  }
+}
+
+impl ShellInterface for Prod {
+  fn run_command(&mut self, command: ShellCommand) -> CommandResult<ExitStatus, StartError> {
+    CommandResult {
+      result: build_command_from_shell_command(&command)
+        .status()
+        .map(ExitStatus::from)
+        .map_err(StartError::from),
+      command,
+    }
+  }
+
+  fn collect_command_output(
+    &mut self,
+    command: ShellCommand,
+  ) -> CommandResult<CommandOutput, StartError> {
+    CommandResult {
+      result: build_command_from_shell_command(&command)
+        .output()
+        .map(CommandOutput::from)
+        .map_err(StartError::from),
+      command,
+    }
   }
 }

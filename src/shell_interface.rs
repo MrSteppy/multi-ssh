@@ -5,7 +5,6 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::fmt::{Debug, Display, Formatter};
 use std::iter::once;
-use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::{io, process};
@@ -13,9 +12,42 @@ use std::{io, process};
 #[derive(Debug)]
 pub struct EnvCommand<'a, E> {
   command: ShellCommand,
-  phantom_data: PhantomData<&'a E>,
-  #[cfg(test)]
   environment: &'a mut E,
+}
+
+impl<E> EnvCommand<'_, E>
+where
+  E: ShellInterface,
+{
+  pub fn run(self) -> CommandResult<ExitStatus, StartError> {
+    self.environment.run_command(self.command)
+  }
+  
+  pub fn output(self) -> CommandResult<CommandOutput, StartError> {
+    self.environment.collect_command_output(self.command)
+  }
+  
+  pub fn run_logged(self, logger: &Logger) -> CommandResult<LoggedRunOutput, StartError>
+  where
+    Self: Sized,
+  {
+    match logger.level {
+      LogLevel::Debug | LogLevel::Info => {
+        let res = self.run();
+        CommandResult {
+          result: res.result.map(LoggedRunOutput::from),
+          command: res.command,
+        }
+      }
+      LogLevel::Error => {
+        let res = self.output();
+        CommandResult {
+          result: res.result.map(LoggedRunOutput::from),
+          command: res.command,
+        }
+      }
+    }
+  }
 }
 
 #[derive(Debug, Clone)]
@@ -38,12 +70,10 @@ pub enum ShellCommand {
 }
 
 impl ShellCommand {
-  pub fn in_env<E>(self, _environment: &mut E) -> EnvCommand<E> {
+  pub fn in_env<E>(self, environment: &mut E) -> EnvCommand<E> {
     EnvCommand {
       command: self,
-      phantom_data: Default::default(),
-      #[cfg(test)]
-      environment: _environment,
+      environment,
     }
   }
 }
@@ -120,8 +150,7 @@ impl Display for ShellCommand {
   }
 }
 
-//TODO remove crate visibility once it isn't needed anymore
-pub(crate) fn command_to_string(command: &Command) -> String {
+fn command_to_string(command: &Command) -> String {
   once(command.get_program().to_string_lossy().to_string())
     .chain(command.get_args().map(|arg| {
       let arg_str = arg.to_string_lossy();
@@ -144,7 +173,7 @@ macro_rules! cmd {
   }};
 }
 
-fn build_command_from_shell_command(shell_command: &ShellCommand) -> Command {
+pub fn build_command_from_shell_command(shell_command: &ShellCommand) -> Command {
   match shell_command {
     ShellCommand::Ssh {
       address,
@@ -191,51 +220,11 @@ fn build_command_from_shell_command(shell_command: &ShellCommand) -> Command {
 }
 
 pub trait ShellInterface {
-  fn run(self) -> CommandResult<ExitStatus, StartError>;
-  fn output(self) -> CommandResult<CommandOutput, StartError>;
-  fn run_logged(self, logger: &Logger) -> CommandResult<LoggedRunOutput, StartError>
-  where
-    Self: Sized,
-  {
-    match logger.level {
-      LogLevel::Debug | LogLevel::Info => {
-        let res = self.run();
-        CommandResult {
-          result: res.result.map(LoggedRunOutput::from),
-          command: res.command,
-        }
-      }
-      LogLevel::Error => {
-        let res = self.output();
-        CommandResult {
-          result: res.result.map(LoggedRunOutput::from),
-          command: res.command,
-        }
-      }
-    }
-  }
-}
-
-impl<E> ShellInterface for EnvCommand<'_, E> {
-  fn run(self) -> CommandResult<ExitStatus, StartError> {
-    CommandResult {
-      result: build_command_from_shell_command(&self.command)
-        .status()
-        .map(ExitStatus::from)
-        .map_err(StartError),
-      command: self.command,
-    }
-  }
-
-  fn output(self) -> CommandResult<CommandOutput, StartError> {
-    CommandResult {
-      result: build_command_from_shell_command(&self.command)
-        .output()
-        .map(CommandOutput::from)
-        .map_err(StartError),
-      command: self.command,
-    }
-  }
+  fn run_command(&mut self, command: ShellCommand) -> CommandResult<ExitStatus, StartError>;
+  fn collect_command_output(
+    &mut self,
+    command: ShellCommand,
+  ) -> CommandResult<CommandOutput, StartError>;
 }
 
 pub trait MaybeCast<T> {
