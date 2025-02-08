@@ -9,9 +9,18 @@ use std::{env, io};
 
 pub trait Environment {
   fn args_os(&self) -> Vec<OsString>;
-  fn var<K>(&self, key: K) -> Result<String, VarError>
+  fn var_os<K>(&self, key: K) -> Option<OsString>
   where
     K: AsRef<OsStr>;
+  fn var<K>(&self, key: K) -> Result<String, VarError>
+  where
+    K: AsRef<OsStr>,
+  {
+    self
+      .var_os(key)
+      .ok_or(VarError::NotPresent)
+      .and_then(|s| s.into_string().map_err(VarError::NotUnicode))
+  }
   fn set_var<K, V>(&mut self, key: K, value: V)
   where
     K: AsRef<OsStr>,
@@ -26,6 +35,13 @@ pub struct Prod;
 impl Environment for Prod {
   fn args_os(&self) -> Vec<OsString> {
     env::args_os().collect()
+  }
+
+  fn var_os<K>(&self, key: K) -> Option<OsString>
+    where
+      K: AsRef<OsStr>
+  {
+    env::var_os(key)
   }
 
   fn var<K>(&self, key: K) -> Result<String, VarError>
