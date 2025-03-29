@@ -23,6 +23,12 @@ pub struct TestEnvironment {
 }
 
 #[derive(Debug)]
+pub struct SshServer {
+  pub name: String,
+  pub home_dir: FsEntry,
+}
+
+#[derive(Debug)]
 pub struct FsEntry {
   pub name: OsString,
   pub kind: FsEntryKind,
@@ -30,12 +36,15 @@ pub struct FsEntry {
 
 #[derive(Debug)]
 pub enum FsEntryKind {
-  Directory {
-    entries: Vec<FsEntry>,
-  },
+  Directory(Dir),
   File {
     contents: String,
   }
+}
+
+#[derive(Debug)]
+pub struct Dir {
+  pub contents: Vec<FsEntry>,
 }
 
 impl Environment for TestEnvironment {
