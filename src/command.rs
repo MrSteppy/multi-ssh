@@ -178,7 +178,7 @@ mod test {
     else {
       panic!("command shouldn't exist");
     };
-    assert_eq!(e.to_string(), "Failed to execute command 'python7': Failed to start command: No such file or directory (os error 2)");
+    assert_eq!(e.to_string(), "Failed to execute command 'python7 test-ressources/python/exit_1.py': Failed to start command: No such file or directory (os error 2)");
   }
 
   #[test]
