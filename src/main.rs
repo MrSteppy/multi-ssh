@@ -757,6 +757,50 @@ mod test {
 
   #[test]
   fn test_parse_server_configuration() {
+    use std::env;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    // Create an isolated temporary HOME directory to avoid touching the real home.
+    // Ensure the environment is restored even if the test fails by using a guard.
+    struct EnvVarGuard {
+      key: &'static str,
+      prev: Option<std::ffi::OsString>,
+    }
+    impl EnvVarGuard {
+      fn set_path(key: &'static str, value: &std::path::Path) -> Self {
+        let prev = env::var_os(key);
+        env::set_var(key, value);
+        Self { key, prev }
+      }
+    }
+    impl Drop for EnvVarGuard {
+      fn drop(&mut self) {
+        match &self.prev {
+          Some(v) => env::set_var(self.key, v),
+          None => env::remove_var(self.key),
+        }
+      }
+    }
+
+    // Build a unique temp directory under the OS temp dir
+    let unique = format!(
+      "multi_ssh_test_home_{}_{}",
+      std::process::id(),
+      SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+    );
+    let temp_home = env::temp_dir().join(unique);
+    fs::create_dir_all(&temp_home).expect("create temp HOME");
+
+    // Override HOME (and USERPROFILE for Windows) for the duration of the test
+    let _home_guard = EnvVarGuard::set_path("HOME", &temp_home);
+    let _userprofile_guard = EnvVarGuard::set_path("USERPROFILE", &temp_home);
+
+    // Prepare the local dir inside the temp HOME
+    let local_dir = temp_home.join("fizz/buzz");
+    fs::create_dir_all(&local_dir).expect("mkdir -p temp local dir");
+    let canonical_local_dir =
+      fs::canonicalize(&local_dir).expect("canonicalize temp local dir");
+
     let servers =
       parse_server_configuration("foo:bar,.:fizz/buzz").expect("valid server configuration");
     assert_eq!(
@@ -769,7 +813,7 @@ mod test {
         },
         Server {
           address: ServerAddress::Localhost,
-          server_directory_path: PathBuf::from("fizz/buzz"),
+          server_directory_path: canonical_local_dir,
         }
       ],
       servers
