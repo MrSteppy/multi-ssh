@@ -79,7 +79,7 @@ enum Command {
     #[arg(short = 'd', long, default_value = "plugins")]
     upload_directory: PathBuf,
     /// Skip the confirmation dialog
-    #[arg(long, default_value = "false")]
+    #[arg(short = 'y', long, default_value = "false")]
     no_confirm: bool,
     /// The prefix of the name of older versions of the file, which should be replaced or deleted
     #[arg(short, long)]
