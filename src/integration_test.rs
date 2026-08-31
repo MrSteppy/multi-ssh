@@ -74,6 +74,14 @@ impl Environment for TestEnvironment {
   fn read_line(&mut self) -> Result<String, Error> {
     self.stdin.pop_front().ok_or_else(|| Error::other("Unexpected call to read_line: No input prepared"))
   }
+
+  fn is_ssh_agent_started(&self) -> bool {
+    self.ssh_agent_started
+  }
+
+  fn set_ssh_agent_started(&mut self, enabled: bool) {
+    self.ssh_agent_started = enabled;
+  }
 }
 
 impl ShellInterface for TestEnvironment {

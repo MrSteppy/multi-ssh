@@ -18,7 +18,7 @@ use crate::os_string_builder::ReplaceWithOsStr;
 use crate::server::{RelativeLocalPathAnker, ServerAddress};
 use crate::shell_interface::{ScpParam, ServerCommand, ShellCommand, ShellInterface};
 use clap::{Parser, Subcommand, ValueEnum};
-use lazy_regex::{lazy_regex, Lazy, Regex};
+use lazy_regex::{Lazy, Regex, lazy_regex};
 use server::{Server, ServerReference};
 use std::cell::LazyCell;
 use std::ffi::OsString;
@@ -170,6 +170,30 @@ where
       },
     };
 
+    macro_rules! start_ssh_agent {
+      () => {
+        self.start_ssh_agent(&logger)?;
+      };
+    }
+
+    macro_rules! ssh {
+      ($($field:ident $(: $value:expr)?$(,)? )*) => {{
+        start_ssh_agent!();
+        ShellCommand::Ssh {
+          $( $field $(: $value)? ),*
+        }
+      }};
+    }
+
+    macro_rules! scp {
+      ($($field:ident $(: $value:expr)?$(,)? )*) => {{
+        start_ssh_agent!();
+        ShellCommand::Scp {
+          $( $field $(: $value)? ),*
+        }
+      }};
+    }
+
     let mut configured_servers = LazyCell::new(|| self.parse_server_configuration_from_env());
     let servers = args
       .servers
@@ -223,8 +247,6 @@ where
           None => None,
         };
 
-        self.start_ssh_agent(&logger)?;
-
         //make sure files exist
         match &file_server {
           Some(file_server) => match &file_server.address {
@@ -233,7 +255,7 @@ where
               files = files
                 .iter()
                 .map(|file| {
-                  let output = ShellCommand::Ssh {
+                  let output = ssh! {
                     address: ssh_address.to_string(),
                     server_command: ServerCommand::Realpath {
                       path: file_server.server_directory_path.join(file),
@@ -313,7 +335,7 @@ where
               server,
               actions: {
                 let present_file_names: Vec<OsString> = match &server.address {
-                  ServerAddress::Ssh { ssh_address } => ShellCommand::Ssh {
+                  ServerAddress::Ssh { ssh_address } => ssh! {
                     address: ssh_address.to_string(),
                     server_command: ServerCommand::Ls {
                       dir: working_directory.clone(),
@@ -464,27 +486,40 @@ where
           for file_action in server_actions.actions {
             match file_action.kind {
               Action::Add | Action::Replace => {
-                let source = match &file_server {
-                  Some(file_server) => ScpParam::from((
-                    file_server,
-                    file_server.server_directory_path.join(&file_action.file),
-                  )),
-                  None => ScpParam::from(file_action.file.as_path()),
-                };
-                let destination = ScpParam::from((server, &server_actions.working_directory));
-                ShellCommand::Scp {
-                  source,
-                  destination,
+                //don't use scp on localhost
+                if file_server.is_none() && matches!(server.address, ServerAddress::Localhost) {
+                  let file = file_action.file;
+                  let dest = server_actions.working_directory.join(file_action.file_name);
+                  fs::copy(&file, &dest).map_err(|e| {
+                    format!(
+                      "Failed to copy from {} to {}: {e}",
+                      file.to_string_lossy(),
+                      dest.to_string_lossy()
+                    )
+                  })?;
+                } else {
+                  let source = match &file_server {
+                    Some(file_server) => ScpParam::from((
+                      file_server,
+                      file_server.server_directory_path.join(&file_action.file),
+                    )),
+                    None => ScpParam::from(&file_action.file),
+                  };
+                  let destination = ScpParam::from((server, &server_actions.working_directory));
+                  scp! {
+                    source,
+                    destination,
+                  }
+                    .in_env(env!())
+                    .run_logged(&logger)
+                    .and_expect_success()
+                    .into_result_with_error_logging(&logger)
+                    .map_err(|e| format!("upload failure: {e}"))?;
                 }
-                .in_env(env!())
-                .run_logged(&logger)
-                .and_expect_success()
-                .into_result_with_error_logging(&logger)
-                .map_err(|e| format!("upload failure: {e}"))?;
               }
               Action::Delete => match &server.address {
                 ServerAddress::Ssh { ssh_address } => {
-                  ShellCommand::Ssh {
+                  ssh! {
                     address: ssh_address.to_string(),
                     server_command: ServerCommand::Rm {
                       file: server_actions.working_directory.join(&file_action.file),
@@ -503,7 +538,7 @@ where
               },
               Action::Rename { new_name } => match &server.address {
                 ServerAddress::Ssh { ssh_address } => {
-                  ShellCommand::Ssh {
+                  ssh! {
                     address: ssh_address.to_string(),
                     server_command: ServerCommand::Mv {
                       source: server_actions.working_directory.join(&file_action.file),
@@ -529,13 +564,12 @@ where
         log!(logger, "Done!");
       }
       Command::Command { command } => {
-        self.start_ssh_agent(&logger)?;
         Self::require_non_empty_servers(&servers)?;
         for server in servers {
           log!(logger, "Running command on '{}'...", server.get_name());
           match &server.address {
             ServerAddress::Ssh { ssh_address } => {
-              ShellCommand::Ssh {
+              ssh! {
                 address: ssh_address.to_string(),
                 server_command: ServerCommand::Execute {
                   working_directory: server.server_directory_path.clone(),
@@ -625,28 +659,37 @@ where
         }
 
         Self::require_non_empty_servers(&servers)?;
-        self.start_ssh_agent(&logger)?;
 
         for server in servers {
           log!(logger, "Getting file from {}...", server.get_name());
-          let source = ScpParam::from((&server, server.server_directory_path.join(&file)));
-          ShellCommand::Scp {
-            source: source.clone(),
-            destination: ScpParam::from(download_directory.as_path()),
+          let file_path = server.server_directory_path.join(&file);
+          let downloaded_file_path = download_directory.join(file_name);
+          if matches!(server.address, ServerAddress::Localhost) {
+            //no need to use scp on localhost
+            fs::copy(&file_path, &downloaded_file_path).map_err(|e| {
+              format!(
+                "failed to copy {} to {}: {e}",
+                file_path.to_string_lossy(),
+                downloaded_file_path.to_string_lossy()
+              )
+            })?;
+          } else {
+            scp! {
+              source: ScpParam::from((&server, &file_path)),
+              destination: ScpParam::from(&download_directory),
+            }
+              .in_env(env!())
+              .run_logged(&logger)
+              .and_expect_success()
+              .into_result_with_error_logging(&logger)
+              .map_err(|e| format!("download failure: {e}"))?;
           }
-          .in_env(env!())
-          .run_logged(&logger)
-          .and_expect_success()
-          .into_result_with_error_logging(&logger)
-          .map_err(|e| format!("download failure: {e}"))?;
 
           //open file in editor
           let editor_command = shell_words::split(&editor)
             .map_err(|e| format!("failed to parse editor command: {e}"))?
             .into_iter()
-            .map(|part| {
-              part.replace_with_os_str(FILE_PLACEHOLDER, download_directory.join(file_name))
-            })
+            .map(|part| part.replace_with_os_str(FILE_PLACEHOLDER, &file_path))
             .collect::<Vec<_>>();
 
           ShellCommand::Editor(editor_command)
@@ -656,16 +699,26 @@ where
             .into_result_with_error_logging(&logger)
             .map_err(|e| format!("failed to open file in editor: {e}"))?;
 
-          //upload file again
-          ShellCommand::Scp {
-            source: ScpParam::from(download_directory.join(file_name).as_path()),
-            destination: source,
+          //upload file again; don't use scp on localhost
+          if matches!(server.address, ServerAddress::Localhost) {
+            fs::copy(&downloaded_file_path, &file_path).map_err(|e| {
+              format!(
+                "failed to copy {} to {}: {e}",
+                file_path.to_string_lossy(),
+                download_directory.to_string_lossy()
+              )
+            })?;
+          } else {
+            scp! {
+              source: ScpParam::from(&downloaded_file_path),
+              destination: ScpParam::from((&server, &file_path)),
+            }
+              .in_env(env!())
+              .run_logged(&logger)
+              .and_expect_success()
+              .into_result_with_error_logging(&logger)
+              .map_err(|e| format!("failed to re-upload file: {e}"))?;
           }
-          .in_env(env!())
-          .run_logged(&logger)
-          .and_expect_success()
-          .into_result_with_error_logging(&logger)
-          .map_err(|e| format!("failed to re-upload file: {e}"))?;
         }
 
         log!(logger, "Done!");
@@ -706,6 +759,10 @@ where
   fn start_ssh_agent(&mut self, logger: &Logger) -> Result<(), String> {
     let env = &mut self.environment;
 
+    if env.is_ssh_agent_started() {
+      return Ok(());
+    }
+
     //start the ssh agent
     let agent_output = ShellCommand::SshAgent
       .in_env(env)
@@ -732,6 +789,9 @@ where
       .and_expect_success()
       .into_result_with_error_logging(logger)
       .map_err(|e| format!("failed to add ssh-key: {e}"))?;
+
+    env.set_ssh_agent_started(true);
+
     Ok(())
   }
 

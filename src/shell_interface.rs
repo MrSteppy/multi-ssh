@@ -70,7 +70,7 @@ pub enum ShellCommand {
 }
 
 impl ShellCommand {
-  pub fn in_env<E>(self, environment: &mut E) -> EnvCommand<E> {
+  pub fn in_env<E>(self, environment: &mut E) -> EnvCommand<'_, E> {
     EnvCommand {
       command: self,
       environment,
@@ -126,6 +126,12 @@ impl From<&Path> for ScpParam {
       server: None,
       path: PathBuf::from(value),
     }
+  }
+}
+
+impl From<&PathBuf> for ScpParam {
+  fn from(value: &PathBuf) -> Self {
+    Self::from(value.as_path())
   }
 }
 
