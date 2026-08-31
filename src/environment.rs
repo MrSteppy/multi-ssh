@@ -1,6 +1,6 @@
-use crate::shell_interface::{
-  build_command_from_shell_command, CommandOutput, CommandResult, ExitStatus, ShellCommand,
-  ShellInterface, StartError,
+use crate::shell_interface::{CommandOutput, CommandResult, ExitStatus, ShellCommand,
+                             ShellInterface, StartError,
+                             build_command_from_shell_command,
 };
 use std::env::VarError;
 use std::ffi::{OsStr, OsString};
@@ -60,7 +60,10 @@ impl Environment for Prod {
     K: AsRef<OsStr>,
     V: AsRef<OsStr>,
   {
-    env::set_var(key, value);
+    unsafe {
+      //multi-ssh is single threaded
+      env::set_var(key, value);
+    }
   }
 
   fn get_home_directory(&self) -> Option<PathBuf> {
