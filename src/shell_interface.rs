@@ -129,6 +129,12 @@ impl From<&Path> for ScpParam {
   }
 }
 
+impl From<&PathBuf> for ScpParam {
+  fn from(value: &PathBuf) -> Self {
+    Self::from(value.as_path())
+  }
+}
+
 impl From<&ScpParam> for OsString {
   fn from(value: &ScpParam) -> Self {
     let mut builder = osf!();
