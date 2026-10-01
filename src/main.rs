@@ -689,7 +689,7 @@ where
           let editor_command = shell_words::split(&editor)
             .map_err(|e| format!("failed to parse editor command: {e}"))?
             .into_iter()
-            .map(|part| part.replace_with_os_str(FILE_PLACEHOLDER, &file_path))
+            .map(|part| part.replace_with_os_str(FILE_PLACEHOLDER, &downloaded_file_path))
             .collect::<Vec<_>>();
 
           ShellCommand::Editor(editor_command)
